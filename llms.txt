@@ -1,0 +1,9 @@
+# Jolteon
+
+> Headless scene lighting and rendering.
+
+## Agent resources
+
+- [Project guide](README.md): Setup and examples.
+- [Agent skill](SKILL.md): Native commands and engine workflows.
+- [Rigid assembly goal planner](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md): Render selected frames from a verified animated GLB or combine it with a RootCause world.

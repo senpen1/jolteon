@@ -7,6 +7,10 @@ description: Render, light, shade, inspect, and mathematically verify 3D scenes 
 
 Jolteon is a ~1.1 MB pure-Rust, zero-dependency headless 3D renderer built for AI agents (`CLI`, `MCP`, and `479 KB` zero-import `WASM`). It evaluates a compact declarative pipe language (`Jolteon-Pipe`) across three physically based engines (`realtime`, `fast`, `pt`) and verifies every frame with a built-in 9-invariant `--strict` mathematical render oracle (~95 tokens).
 
+## Rigid assembly goal planner
+
+Use Jolteon directly for standalone rendering. For stills of a generated rigid assembly, request `preview` with frame indices and camera azimuth through the gateway. Send the current revision and a new azimuth for a camera-only edit. [Goal planner guide](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md)
+
 ## 1. Choose Your Interface
 
 ### Option A — MCP Server (preferred for iterative lookdev & staging)

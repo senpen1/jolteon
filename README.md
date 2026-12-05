@@ -21,6 +21,12 @@ Jolteon replaces heavyweight headless Blender stacks (`953 MB`) and headless Chr
 
 ---
 
+## Rigid assembly goal planner
+
+Use Jolteon directly for lighting and rendering an existing scene. For a rendered mechanism, the planner resolves the dependencies of a `preview` goal: geometry from [Forma](https://github.com/wrong-nebula/forma), maps and hulls from [Hullyeah](https://github.com/wrong-nebula/hullyeah), and a rigid clip from [BoneDry](https://github.com/wrong-nebula/bonedry). A camera-only revision reuses the animated GLB and renders the requested frames from the rest checkpoint. The optional [RootCause integration](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md#rootcause-environments) adds scenery to a `scene_preview`.
+
+The planner runs the stages needed for each goal and returns file paths with checks for baked maps, attached hulls and sampled poses when an animated asset is present. [Goal planner setup and example](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md)
+
 ## Quickstart
 
 ```bash
