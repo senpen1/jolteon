@@ -200,3 +200,59 @@ where
         });
     }
 }
+
+/// Scoped write access to disjoint pixel spans in a parallel render pass.
+pub(crate) struct PixelPlane<'a, T> {
+    ptr: *mut T,
+    len: usize,
+    borrow: std::marker::PhantomData<&'a mut [T]>,
+}
+
+// SAFETY: span callers guarantee exclusive access to each element.
+unsafe impl<T: Send> Sync for PixelPlane<'_, T> {}
+
+impl<'a, T> PixelPlane<'a, T> {
+    pub fn new(values: &'a mut [T]) -> Self {
+        Self {
+            ptr: values.as_mut_ptr(),
+            len: values.len(),
+            borrow: std::marker::PhantomData,
+        }
+    }
+
+    /// # Safety
+    /// No other live reference may overlap this range.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn span(&self, start: usize, len: usize) -> &mut [T] {
+        assert!(len <= self.len && start <= self.len - len);
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), len) }
+    }
+}
+
+#[cfg(test)]
+mod pixel_plane_tests {
+    use super::{parallel_for_chunks, PixelPlane};
+
+    #[test]
+    fn partial_tiles_write_their_own_pixels() {
+        const WIDTH: usize = 37;
+        const HEIGHT: usize = 19;
+        const TILE: usize = 16;
+        let mut pixels = vec![0; WIDTH * HEIGHT];
+        let plane = PixelPlane::new(&mut pixels);
+        let columns = WIDTH.div_ceil(TILE);
+        parallel_for_chunks(columns * HEIGHT.div_ceil(TILE), |tile| {
+            let x = (tile % columns) * TILE;
+            let y = (tile / columns) * TILE;
+            let width = TILE.min(WIDTH - x);
+            for row in y..HEIGHT.min(y + TILE) {
+                // SAFETY: Each tile owns a distinct column range on these rows.
+                let span = unsafe { plane.span(row * WIDTH + x, width) };
+                span.fill(tile + 1);
+            }
+        });
+        for (i, value) in pixels.into_iter().enumerate() {
+            assert_eq!(value, (i / WIDTH / TILE) * columns + (i % WIDTH) / TILE + 1);
+        }
+    }
+}

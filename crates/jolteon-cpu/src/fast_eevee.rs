@@ -357,10 +357,17 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
     // Parallel row bands for resolve
     let row_results: Vec<(Vec<f64>, f64, u64, u64)> = {
         use std::sync::Mutex;
-        let out_ptr = &mut buf as *mut RenderBuffers as usize;
-        let wp_ptr = world_pos.as_mut_ptr() as usize;
-        let dh_ptr = direct_hdr.as_mut_ptr() as usize;
-        let vz_ptr = view_z.as_mut_ptr() as usize;
+        use crate::sampler::PixelPlane;
+        let albedo_plane = PixelPlane::new(&mut buf.albedo);
+        let alpha_plane = PixelPlane::new(&mut buf.alpha);
+        let beauty_plane = PixelPlane::new(&mut buf.beauty);
+        let depth_plane = PixelPlane::new(&mut buf.depth);
+        let normal_plane = PixelPlane::new(&mut buf.normal);
+        let obj_id_plane = PixelPlane::new(&mut buf.obj_id);
+        let roughness_plane = PixelPlane::new(&mut buf.roughness);
+        let wp_slice_plane = PixelPlane::new(&mut world_pos);
+        let dh_slice_plane = PixelPlane::new(&mut direct_hdr);
+        let vz_slice_plane = PixelPlane::new(&mut view_z);
         let stats = Mutex::new(Vec::<(Vec<f64>, f64, u64, u64)>::new());
 
         parallel_for_chunks(h, |y| {
@@ -369,12 +376,18 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
             let mut sh_hits = 0u64;
             let mut sh_tests = 0u64;
 
-            // SAFETY: each chunk `y` exclusively writes row `y` across all buffers.
-            let b_ref = unsafe { &mut *(out_ptr as *mut RenderBuffers) };
-            let wp_slice = unsafe { std::slice::from_raw_parts_mut(wp_ptr as *mut Vec3, w * h) };
-            let dh_slice = unsafe { std::slice::from_raw_parts_mut(dh_ptr as *mut Vec3, w * h) };
-            let vz_slice = unsafe { std::slice::from_raw_parts_mut(vz_ptr as *mut f32, w * h) };
-
+            // SAFETY: Each worker owns a distinct row until this pass joins.
+            let start = y * w;
+            let albedo = unsafe { albedo_plane.span(start, w) };
+            let alpha = unsafe { alpha_plane.span(start, w) };
+            let beauty = unsafe { beauty_plane.span(start, w) };
+            let depth = unsafe { depth_plane.span(start, w) };
+            let normal = unsafe { normal_plane.span(start, w) };
+            let obj_id = unsafe { obj_id_plane.span(start, w) };
+            let roughness = unsafe { roughness_plane.span(start, w) };
+            let wp_slice = unsafe { wp_slice_plane.span(start, w) };
+            let dh_slice = unsafe { dh_slice_plane.span(start, w) };
+            let vz_slice = unsafe { vz_slice_plane.span(start, w) };
             for x in 0..w {
                 let idx = y * w + x;
                 let packed = vbuf[idx].load(Ordering::Relaxed);
@@ -382,9 +395,9 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
 
                 if packed == 0 {
                     let bg = env.eval_dir(ray_dir);
-                    b_ref.beauty[idx] = bg;
-                    dh_slice[idx] = bg;
-                    b_ref.alpha[idx] = if cfg.transparent_bg { 0.0 } else { 1.0 };
+                    beauty[x] = bg;
+                    dh_slice[x] = bg;
+                    alpha[x] = if cfg.transparent_bg { 0.0 } else { 1.0 };
                     row_env += bg.luminance() as f64;
                     continue;
                 }
@@ -399,13 +412,13 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                 let wo = (-ray_dir).normalize();
                 sp.clamp_view_normal(wo);
 
-                wp_slice[idx] = pos;
-                vz_slice[idx] = z_dist;
-                b_ref.depth[idx] = z_dist;
-                b_ref.normal[idx] = sp.shading_n;
-                b_ref.albedo[idx] = sp.base_color;
-                b_ref.roughness[idx] = sp.roughness;
-                b_ref.obj_id[idx] = scene.objects[tri.obj_idx as usize].id;
+                wp_slice[x] = pos;
+                vz_slice[x] = z_dist;
+                depth[x] = z_dist;
+                normal[x] = sp.shading_n;
+                albedo[x] = sp.base_color;
+                roughness[x] = sp.roughness;
+                obj_id[x] = scene.objects[tri.obj_idx as usize].id;
 
                 // Direct Lighting: LTC Area Lights + Sun/Point/Spot + PCSS + Shadow Terminator Bias
                 let mut direct = sp.emission;
@@ -471,17 +484,17 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                     let ratio = if unocc_lum > 1e-5 { (occ_lum / unocc_lum).clamp(0.0, 1.0) } else { 1.0 };
                     let bg = env.eval_dir(ray_dir);
                     if cfg.transparent_bg {
-                        b_ref.beauty[idx] = Vec3::ZERO;
-                        b_ref.alpha[idx] = (1.0 - ratio).clamp(0.0, 1.0);
+                        beauty[x] = Vec3::ZERO;
+                        alpha[x] = (1.0 - ratio).clamp(0.0, 1.0);
                     } else {
-                        b_ref.beauty[idx] = bg * ratio;
-                        b_ref.alpha[idx] = 1.0;
+                        beauty[x] = bg * ratio;
+                        alpha[x] = 1.0;
                     }
-                    dh_slice[idx] = b_ref.beauty[idx];
+                    dh_slice[x] = beauty[x];
                 } else {
                     let total = direct + ibl_total;
-                    b_ref.beauty[idx] = total;
-                    dh_slice[idx] = total;
+                    beauty[x] = total;
+                    dh_slice[x] = total;
                 }
             }
             stats.lock().unwrap().push((row_l, row_env, sh_hits, sh_tests));

@@ -138,9 +138,16 @@ pub fn render_realtime_frame_into(
     tiles.sort_by_key(|&(tx, ty)| morton2d(tx as u32, ty as u32));
 
     use std::sync::Mutex;
-    let out_ptr = buf as *mut RenderBuffers as usize;
-    let wp_ptr = history.scratch_pos.as_mut_ptr() as usize;
-    let vz_ptr = history.scratch_z.as_mut_ptr() as usize;
+    use crate::sampler::PixelPlane;
+    let albedo_plane = PixelPlane::new(&mut buf.albedo);
+    let alpha_plane = PixelPlane::new(&mut buf.alpha);
+    let beauty_plane = PixelPlane::new(&mut buf.beauty);
+    let depth_plane = PixelPlane::new(&mut buf.depth);
+    let normal_plane = PixelPlane::new(&mut buf.normal);
+    let obj_id_plane = PixelPlane::new(&mut buf.obj_id);
+    let roughness_plane = PixelPlane::new(&mut buf.roughness);
+    let wp_slice_plane = PixelPlane::new(&mut history.scratch_pos);
+    let vz_slice_plane = PixelPlane::new(&mut history.scratch_z);
     let stats = Mutex::new(Vec::<(Vec<f64>, f64, u64, u64)>::new());
 
     let wf = w.max(1) as f32;
@@ -161,16 +168,23 @@ pub fn render_realtime_frame_into(
         let mut sh_hits = 0u64;
         let mut sh_tests = 0u64;
 
-        // SAFETY: tiles partition `[0..w) × [0..h)` disjointly.
-        let b_ref = unsafe { &mut *(out_ptr as *mut RenderBuffers) };
-        let wp_slice = unsafe { std::slice::from_raw_parts_mut(wp_ptr as *mut Vec3, n_px) };
-        let vz_slice = unsafe { std::slice::from_raw_parts_mut(vz_ptr as *mut f32, n_px) };
-
         for py in y0..y1 {
+            // SAFETY: Tile bounds assign disjoint row segments to workers until this pass joins.
+            let start = py * w + x0;
+            let len = x1 - x0;
+            let albedo = unsafe { albedo_plane.span(start, len) };
+            let alpha = unsafe { alpha_plane.span(start, len) };
+            let beauty = unsafe { beauty_plane.span(start, len) };
+            let depth = unsafe { depth_plane.span(start, len) };
+            let normal = unsafe { normal_plane.span(start, len) };
+            let obj_id = unsafe { obj_id_plane.span(start, len) };
+            let roughness = unsafe { roughness_plane.span(start, len) };
+            let wp_slice = unsafe { wp_slice_plane.span(start, len) };
+            let vz_slice = unsafe { vz_slice_plane.span(start, len) };
             let sy = (py as f32 + 0.5 + jit_px_y) / hf;
             let ndc_y = 1.0 - 2.0 * sy + 2.0 * cam.shift_y;
             for px in x0..x1 {
-                let idx = py * w + px;
+                let column = px - x0;
                 let sx = (px as f32 + 0.5 + jit_px_x) / wf;
                 let ndc_x = 2.0 * sx - 1.0 + 2.0 * cam.shift_x;
 
@@ -189,11 +203,11 @@ pub fn render_realtime_frame_into(
 
                 let Some(hit) = intersect_closest_alpha(scene, bvh, &ray, has_alpha_mask) else {
                     let bg = env.eval_dir(ray.dir);
-                    b_ref.beauty[idx] = bg;
-                    b_ref.obj_id[idx] = 0;
-                    b_ref.depth[idx] = f32::INFINITY;
-                    vz_slice[idx] = f32::INFINITY;
-                    b_ref.alpha[idx] = if cfg.transparent_bg { 0.0 } else { 1.0 };
+                    beauty[column] = bg;
+                    obj_id[column] = 0;
+                    depth[column] = f32::INFINITY;
+                    vz_slice[column] = f32::INFINITY;
+                    alpha[column] = if cfg.transparent_bg { 0.0 } else { 1.0 };
                     tile_env += bg.luminance() as f64;
                     continue;
                 };
@@ -219,13 +233,13 @@ pub fn render_realtime_frame_into(
                 }
                 let z_dist = (pos - cam.pos).dot(cam_f).max(1e-4);
 
-                wp_slice[idx] = pos;
-                vz_slice[idx] = z_dist;
-                b_ref.depth[idx] = z_dist;
-                b_ref.normal[idx] = sp.shading_n;
-                b_ref.albedo[idx] = sp.base_color;
-                b_ref.roughness[idx] = sp.roughness;
-                b_ref.obj_id[idx] = scene.objects[tri.obj_idx as usize].id;
+                wp_slice[column] = pos;
+                vz_slice[column] = z_dist;
+                depth[column] = z_dist;
+                normal[column] = sp.shading_n;
+                albedo[column] = sp.base_color;
+                roughness[column] = sp.roughness;
+                obj_id[column] = scene.objects[tri.obj_idx as usize].id;
 
                 // Direct lighting: exact BVH shadow ray (key light) + Precomputed Real-Time PBR
                 let shadow_origin = pos + sp.geom_n * 2e-4;
@@ -309,13 +323,13 @@ pub fn render_realtime_frame_into(
                     let ratio = if unocc_lum > 1e-5 { (occ_lum / unocc_lum).clamp(0.0, 1.0) } else { 1.0 };
                     let bg = env.eval_dir(ray.dir);
                     if cfg.transparent_bg {
-                        b_ref.beauty[idx] = Vec3::ZERO;
-                        b_ref.alpha[idx] = 1.0 - ratio;
+                        beauty[column] = Vec3::ZERO;
+                        alpha[column] = 1.0 - ratio;
                     } else {
-                        b_ref.beauty[idx] = bg * ratio;
+                        beauty[column] = bg * ratio;
                     }
                 } else {
-                    b_ref.beauty[idx] = direct + ibl;
+                    beauty[column] = direct + ibl;
                 }
             }
         }
