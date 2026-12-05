@@ -20,7 +20,7 @@ default-members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "GPL-3.0-or-later"
+license = "MIT"
 description = "Zero-dependency pure-Rust/WASM headless EEVEE-Lite + Cycles-Lite 3D renderer for AI agents, solo or paired with forma & hullyeah."
 
 [profile.release]
