@@ -18,6 +18,7 @@ pub mod fast_eevee;
 pub mod fixtures;
 pub mod jpeg;
 pub mod loaders;
+pub mod look;
 pub mod oracle;
 pub mod path_cycles;
 pub mod postfx;

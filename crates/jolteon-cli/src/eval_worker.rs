@@ -12,6 +12,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     let mut backend = BackendPref::default_for_build();
     let mut strict = true;
     let mut save_on_fail = false;
+    let mut look = jolteon_cpu::look::Look::Default;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -29,6 +30,17 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             "--strict" => strict = true,
             "--no-strict" => strict = false,
             "--save-on-fail" => save_on_fail = true,
+            "--look" => match args
+                .next()
+                .ok_or_else(|| "missing look".to_string())
+                .and_then(|s| jolteon_cpu::look::Look::parse(s))
+            {
+                Ok(value) => look = value,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            },
             _ => {
                 eprintln!("unknown eval-worker option '{arg}'");
                 return ExitCode::from(2);
@@ -43,7 +55,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match serve(io::stdin().lock(), io::stdout().lock(), &renderer, strict, save_on_fail) {
+    match serve(io::stdin().lock(), io::stdout().lock(), &renderer, strict, save_on_fail, look) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("ERR [worker]: {e}");
@@ -58,6 +70,7 @@ fn serve(
     renderer: &FrameRenderer,
     strict: bool,
     save_on_fail: bool,
+    look: jolteon_cpu::look::Look,
 ) -> io::Result<()> {
     output.write_all(b"READY\0")?;
     output.flush()?;
@@ -67,7 +80,7 @@ fn serve(
         let result = (|| {
             let script = std::str::from_utf8(&script).map_err(|e| e.to_string())?;
             let out = std::str::from_utf8(&out).map_err(|e| e.to_string())?;
-            eval_png(Path::new(script), Path::new(out), renderer, strict, save_on_fail)
+            eval_png(Path::new(script), Path::new(out), renderer, strict, save_on_fail, look)
         })();
         let (status, summary) = match result {
             Ok(s) => ("OK", s),
@@ -99,12 +112,14 @@ fn eval_png(
     renderer: &FrameRenderer,
     strict: bool,
     save_on_fail: bool,
+    look: jolteon_cpu::look::Look,
 ) -> Result<String, String> {
     let code =
         fs::read_to_string(script).map_err(|e| format!("read '{}': {e}", script.display()))?;
     let mut session = Session::new();
     session.base_dir = script.parent().map(Path::to_owned);
     session.save_on_fail = save_on_fail;
+    session.look = look;
     let result = match renderer {
         FrameRenderer::Cpu => session.eval_to_png_auto(&code, strict, out)?,
         #[cfg(feature = "gpu")]
