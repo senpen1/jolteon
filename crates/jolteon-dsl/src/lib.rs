@@ -88,6 +88,11 @@ pub struct Session {
     checkpoints: BTreeMap<String, SessionSnapshot>,
     #[cfg(not(target_arch = "wasm32"))]
     pub base_dir: Option<std::path::PathBuf>,
+    /// Keep the frame of a strict-oracle FAIL (PNG written, `rendered = true`, `ok = false`) instead of
+    /// discarding it. The scene state is still rolled back. CLI: `--save-on-fail`.
+    pub save_on_fail: bool,
+    /// Display look applied to every PNG this session writes (`Look::Default` = unchanged). CLI: `--look`.
+    pub look: jolteon_cpu::look::Look,
 }
 
 fn scene_geom_fingerprint(scene: &Scene, cfg: &RenderConfig) -> u64 {
@@ -174,7 +179,21 @@ impl Session {
             checkpoints: BTreeMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             base_dir: None,
+            save_on_fail: false,
+            look: jolteon_cpu::look::Look::Default,
         }
+    }
+
+    /// PNG of a finished render with the session look applied (no copy when the look is `Default`).
+    pub fn encode_png_with_look(&self, out: &RenderOutput) -> Vec<u8> {
+        if self.look == jolteon_cpu::look::Look::Default {
+            return encode_png_rgba(self.config.width, self.config.height, &out.rgba8);
+        }
+        let mut px = out.rgba8.clone();
+        let t = std::time::Instant::now();
+        let mode = jolteon_cpu::look::apply_look(&mut px, self.config.width, self.config.height, Some(&out.buffers), self.look);
+        eprintln!("LOOK {:?}: {mode} {:.2} ms", self.look, t.elapsed().as_secs_f64() * 1000.0);
+        encode_png_rgba(self.config.width, self.config.height, &px)
     }
 
     /// Return a cached `SceneBvh`, rebuilding only when geometry/transforms/LOD change.
@@ -315,6 +334,11 @@ impl Session {
         if !ok && strict {
             self.restore(prev);
             self.history.pop();
+            if self.save_on_fail {
+                self.last_render = Some(out);
+                self.last_probe_summary = None;
+                return EvalResult { ok: false, summary, rendered: true };
+            }
             return EvalResult { ok: false, summary, rendered: false };
         }
         self.last_render = Some(out);
@@ -435,7 +459,7 @@ impl Session {
         let px = self.config.width as u64 * self.config.height as u64;
         let bvh = self.get_or_build_bvh();
         let env = self.get_or_build_env();
-        if px > 2_000_000 {
+        if px > 2_000_000 && self.look == jolteon_cpu::look::Look::Default {
             let f = std::fs::File::create(out_path)
                 .map_err(|e| format!("create '{}': {e}", out_path.display()))?;
             let writer = std::io::BufWriter::with_capacity(65_536, f);
@@ -444,10 +468,12 @@ impl Session {
             )?;
             let ok = audit.strict_pass;
             if !ok && strict {
-                let _ = std::fs::remove_file(out_path);
+                if !self.save_on_fail {
+                    let _ = std::fs::remove_file(out_path);
+                }
                 self.restore(prev);
                 self.history.pop();
-                return Ok(EvalResult { ok: false, summary, rendered: false });
+                return Ok(EvalResult { ok: false, summary, rendered: self.save_on_fail });
             }
             self.last_render = None;
             self.last_probe_summary = Some(summary.clone());
@@ -461,9 +487,17 @@ impl Session {
             if !ok && strict {
                 self.restore(prev);
                 self.history.pop();
+                if self.save_on_fail {
+                    let png = self.encode_png_with_look(&out);
+                    std::fs::write(out_path, png)
+                        .map_err(|e| format!("write '{}': {e}", out_path.display()))?;
+                    self.last_render = Some(out);
+                    self.last_probe_summary = None;
+                    return Ok(EvalResult { ok: false, summary, rendered: true });
+                }
                 return Ok(EvalResult { ok: false, summary, rendered: false });
             }
-            let png = encode_png_rgba(self.config.width, self.config.height, &out.rgba8);
+            let png = self.encode_png_with_look(&out);
             std::fs::write(out_path, png)
                 .map_err(|e| format!("write '{}': {e}", out_path.display()))?;
             self.last_render = Some(out);
@@ -516,6 +550,11 @@ impl Session {
         if !ok && strict {
             self.restore(prev);
             self.history.pop();
+            if self.save_on_fail {
+                self.last_render = Some(out);
+                self.last_probe_summary = None;
+                return EvalResult { ok: false, summary, rendered: true };
+            }
             return EvalResult { ok: false, summary, rendered: false };
         }
         self.last_render = Some(out);
@@ -551,7 +590,7 @@ impl Session {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn export_png_to_path(&mut self, path: &std::path::Path) -> Result<usize, String> {
         let px = self.config.width as u64 * self.config.height as u64;
-        if px > 2_000_000 && self.last_render.is_none() {
+        if px > 2_000_000 && self.last_render.is_none() && self.look == jolteon_cpu::look::Look::Default {
             let bvh = self.get_or_build_bvh();
             let env = self.get_or_build_env();
             let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
@@ -578,7 +617,7 @@ impl Session {
             ));
         }
         let r = self.last_render.as_ref().unwrap();
-        encode_png_rgba(self.config.width, self.config.height, &r.rgba8)
+        self.encode_png_with_look(r)
     }
 
     pub fn export_exr(&mut self) -> Vec<u8> {
@@ -904,15 +943,21 @@ impl Session {
         match (fname, target) {
             ("mat", PipeTarget::Objects(ids)) => {
                 let mname = args.str_pos(0).or_else(|| args.str_kw("name")).unwrap_or("custom");
+                // only_slot=true (with from=): replace only the triangles that use the source material,
+                // leaving the asset's other slots alone. Default (false) keeps the whole-object override.
+                let only_slot = args.bool_kw("only_slot").unwrap_or(false);
+                let mut source_idx: Option<u32> = None;
                 let mut mat = if let Some(arg) = args.kw.get("from") {
                     let ArgVal::Str(name) = arg else { return Err("mat(from=...) requires a quoted material name".into()); };
-                    let mut matches = self.scene.materials.iter().filter(|m| m.name == *name);
-                    let source = matches.next().ok_or_else(|| format!("unknown material '{name}'"))?;
+                    let mut matches = self.scene.materials.iter().enumerate().filter(|(_, m)| m.name == *name);
+                    let (si, source) = matches.next().ok_or_else(|| format!("unknown material '{name}'"))?;
                     if matches.next().is_some() { return Err(format!("ambiguous material name '{name}'")); }
+                    source_idx = Some(si as u32);
                     let mut copy = source.clone();
                     copy.name = mname.to_string();
                     copy
                 } else {
+                    if only_slot { return Err("mat(only_slot=true) requires from=\"<material slot>\"".into()); }
                     Material::preset(mname)
                 };
                 if let Some(c) = args.vec3_kw("base").or_else(|| args.vec3_kw("color")) { mat.pbr.base_color = c; }
@@ -953,9 +998,31 @@ impl Session {
                 }
                 mat.pbr.recompute_flags();
                 let mid = self.scene.add_material(mat);
-                for &oi in ids.iter() {
-                    if let Some(o) = self.scene.objects.get_mut(oi) {
-                        o.material_override = Some(mid);
+                if let (true, Some(src)) = (only_slot, source_idx) {
+                    let mut remapped: BTreeMap<usize, usize> = BTreeMap::new();
+                    for &oi in ids.iter() {
+                        let Some(o) = self.scene.objects.get(oi) else { continue };
+                        match o.material_override {
+                            Some(ov) if ov == src => { self.scene.objects[oi].material_override = Some(mid); continue; }
+                            Some(_) => continue, // the source slot is not visible under another override
+                            None => {}
+                        }
+                        let mi = o.mesh_idx;
+                        let new_mi = if let Some(&n) = remapped.get(&mi) { n } else {
+                            if !self.scene.meshes[mi].tri_materials.contains(&src) { continue; }
+                            let mut m = (*self.scene.meshes[mi]).clone();
+                            for t in m.tri_materials.iter_mut() { if *t == src { *t = mid; } }
+                            let n = self.scene.add_mesh(m);
+                            remapped.insert(mi, n);
+                            n
+                        };
+                        self.scene.objects[oi].mesh_idx = new_mi;
+                    }
+                } else {
+                    for &oi in ids.iter() {
+                        if let Some(o) = self.scene.objects.get_mut(oi) {
+                            o.material_override = Some(mid);
+                        }
                     }
                 }
                 Ok(())

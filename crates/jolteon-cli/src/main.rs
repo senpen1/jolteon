@@ -144,7 +144,7 @@ Usage:
   jolteon spec [--gbnf]
   jolteon render <file.glb|obj|stl|usda|blend|-> [options]
   jolteon eval [script.jolt] [options]
-  jolteon eval-worker [--backend auto|cpu|gpu] [--no-strict]
+  jolteon eval-worker [--backend auto|cpu|gpu] [--no-strict] [--save-on-fail] [--look default|anime]
     Keep the device open for independent PNG renders. After READY + NUL, send
     UTF-8 script and output paths, each terminated by NUL. Each reply is
     OK or ERR, a newline, the render summary or error, and NUL. Close stdin to exit.
@@ -179,6 +179,10 @@ Render options:
   --lod N                  Select LOD level (default: 0)
   --transparent            Transparent background alpha
   --strict | --no-strict   Enforce 9-invariant mathematical render oracle (default: strict)
+  --save-on-fail           Keep the PNG/EXR of a strict FAIL (exit code stays 1, FAIL summary printed;
+                           render / eval / eval-worker). Default: a failed frame is not written
+  --look default|anime     Display look on the written PNG (CPU post pass, same on every backend):
+                           anime = blue-violet black lift, cool mids, softer saturation + AOV contour trace
   --out path.png           Write PNG render
   --exr path.exr           Write linear multi-AOV + Cryptomatte OpenEXR 2.0
   --sheet turn6|4view      Write 1-call contact sheet PNG to --out
@@ -195,6 +199,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
     }
     let input = &args[0];
     let mut cfg = RenderConfig::default();
+    let mut look = jolteon_cpu::look::Look::Default;
     let mut out_png: Option<String> = None;
     let mut out_exr: Option<String> = None;
     let mut sheet_kind: Option<String> = None;
@@ -212,6 +217,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
     let mut eval_blender = false;
     let mut add_key_light = true;
     let mut turntable_bench: u32 = 0;
+    let mut save_on_fail = false;
     let mut backend = BackendPref::default_for_build();
 
     let mut i = 1;
@@ -293,6 +299,14 @@ fn cmd_render(args: &[String]) -> ExitCode {
             "--no-key-light" => add_key_light = false,
             "--strict" => cfg.strict = true,
             "--no-strict" => cfg.strict = false,
+            "--save-on-fail" => save_on_fail = true,
+            "--look" if i + 1 < args.len() => {
+                i += 1;
+                look = match jolteon_cpu::look::Look::parse(&args[i]) {
+                    Ok(l) => l,
+                    Err(e) => { eprintln!("ERR: {e}"); return ExitCode::from(2); }
+                };
+            }
             _ => {}
         }
         i += 1;
@@ -443,7 +457,8 @@ fn cmd_render(args: &[String]) -> ExitCode {
             print!("{}", out.summary);
             let t_png = std::time::Instant::now();
             if let Some(ref p) = out_png {
-                let png = encode_png_rgba(session.config.width, session.config.height, &out.rgba8);
+                session.look = look;
+                let png = session.encode_png_with_look(&out);
                 if let Err(e) = std::fs::write(p, png) {
                     eprintln!("ERR: write '{p}': {e}");
                     return ExitCode::from(1);
@@ -572,8 +587,10 @@ fn cmd_render(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    session.look = look;
     // Constant-memory (<32 MB) tiled streaming PNG path for >2MP CPU renders (e.g. 4K)
     if backend == BackendPref::Cpu
+        && look == jolteon_cpu::look::Look::Default
         && out_png.is_some()
         && out_exr.is_none()
         && sheet_kind.is_none()
@@ -599,7 +616,9 @@ fn cmd_render(args: &[String]) -> ExitCode {
         };
         print!("{summary}");
         if cfg.strict && !audit.strict_pass {
-            let _ = std::fs::remove_file(p);
+            if !save_on_fail {
+                let _ = std::fs::remove_file(p);
+            }
             return ExitCode::from(1);
         }
         return ExitCode::SUCCESS;
@@ -621,7 +640,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
                 Err(e) => { eprintln!("ERR: contact sheet failed: {e}"); return ExitCode::from(1); }
             }
         } else {
-            encode_png_rgba(session.config.width, session.config.height, &out.rgba8)
+            session.encode_png_with_look(&out)
         };
         if let Err(e) = std::fs::write(p, png) {
             eprintln!("ERR: write '{p}': {e}");
@@ -645,6 +664,8 @@ fn cmd_render(args: &[String]) -> ExitCode {
 
 fn cmd_eval(args: &[String]) -> ExitCode {
     let mut strict = true;
+    let mut save_on_fail = false;
+    let mut look = jolteon_cpu::look::Look::Default;
     let mut out_png: Option<String> = None;
     let mut out_exr: Option<String> = None;
     let mut sheet_kind: Option<String> = None;
@@ -663,6 +684,14 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             }
             "--strict" => strict = true,
             "--no-strict" => strict = false,
+            "--save-on-fail" => save_on_fail = true,
+            "--look" if i + 1 < args.len() => {
+                i += 1;
+                look = match jolteon_cpu::look::Look::parse(&args[i]) {
+                    Ok(l) => l,
+                    Err(e) => { eprintln!("ERR: {e}"); return ExitCode::from(2); }
+                };
+            }
             "--out" | "-o" if i + 1 < args.len() => { i += 1; out_png = Some(args[i].clone()); }
             "--exr" if i + 1 < args.len() => { i += 1; out_exr = Some(args[i].clone()); }
             "--sheet" if i + 1 < args.len() => { i += 1; sheet_kind = Some(args[i].clone()); }
@@ -676,6 +705,8 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     }
 
     let mut session = Session::new();
+    session.save_on_fail = save_on_fail;
+    session.look = look;
     let code = if let Some(ref sp) = script_path {
         session.base_dir = Path::new(sp).parent().map(|p| p.to_path_buf());
         match std::fs::read_to_string(sp) {
@@ -743,7 +774,8 @@ fn finish_eval(session: &mut Session, res: jolteon_dsl::EvalResult, strict: bool
         return ExitCode::from(1);
     }
     print!("{}", res.summary);
-    if !res.rendered || (!res.ok && strict) {
+    // --save-on-fail: a strict FAIL still writes the PNG / EXR below, then exits 1
+    if !res.rendered || (!res.ok && strict && !session.save_on_fail) {
         return ExitCode::from(1);
     }
 
@@ -767,7 +799,7 @@ fn finish_eval(session: &mut Session, res: jolteon_dsl::EvalResult, strict: bool
             return ExitCode::from(1);
         }
     }
-    ExitCode::SUCCESS
+    if !res.ok && strict { ExitCode::from(1) } else { ExitCode::SUCCESS }
 }
 
 fn cmd_inspect(args: &[String]) -> ExitCode {
