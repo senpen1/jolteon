@@ -43,30 +43,17 @@ pub fn morton2d(x: u32, y: u32) -> u32 {
     part1by1(x) | (part1by1(y) << 1)
 }
 
-/// Exact 32-bit Sobol direction numbers for dimension 0 (Van der Corput) and dimension 1 (256 B total).
-const SOBOL_DIR_DIM1: [u32; 32] = [
-    0x80000000, 0xc0000000, 0xa0000000, 0xf0000000, 0x88000000, 0xcc000000, 0xaa000000, 0xff000000,
-    0x80800000, 0xc0c00000, 0xa0a00000, 0xf0f00000, 0x88880000, 0xcccc0000, 0xaaaa0000, 0xffff0000,
-    0x80008000, 0xc000c000, 0xa000a000, 0xf000f000, 0x88008800, 0xcc00cc00, 0xaa00aa00, 0xff00ff00,
-    0x80808080, 0xc0c0c0c0, 0xa0a0a0a0, 0xf0f0f0f0, 0x88888888, 0xcccccccc, 0xaaaaaaaa, 0xffffffff,
-];
-
+/// For the second Sobol coordinate, direction column j has a one at every
+/// reversed bit position k whose set bits are a subset of j. Each stage XORs
+/// the upper half of each block into the lower half, applying all 32 columns.
 #[inline(always)]
-fn sobol_1d(mut idx: u32, dim: u32) -> u32 {
-    if (dim & 1) == 0 {
-        idx.reverse_bits()
-    } else {
-        let mut r = 0u32;
-        let mut bit = 0usize;
-        while idx != 0 {
-            if (idx & 1) != 0 {
-                r ^= SOBOL_DIR_DIM1[bit];
-            }
-            idx >>= 1;
-            bit += 1;
-        }
-        r
-    }
+fn sobol_second(mut index: u32) -> u32 {
+    index ^= (index >> 1) & 0x5555_5555;
+    index ^= (index >> 2) & 0x3333_3333;
+    index ^= (index >> 4) & 0x0f0f_0f0f;
+    index ^= (index >> 8) & 0x00ff_00ff;
+    index ^= index >> 16;
+    index.reverse_bits()
 }
 
 /// Zero-LUT `ZSobol` sampler with Burley hash-based Owen scrambling (pbrt-v4 default pattern).
@@ -92,9 +79,21 @@ impl ZSobolSampler {
         // (preserving exact dyadic 1D strata for every power-of-2 spp), then apply Van der Corput
         // bit-reversal + independent output Owen scramble.
         let s_idx = owen_scramble(self.morton_idx, hash_u32(self.seed ^ d.wrapping_mul(0x9e37_79b9)));
-        let raw = sobol_1d(s_idx, 0);
+        let raw = s_idx.reverse_bits();
         let scrambled = owen_scramble(raw, hash_u32(self.seed ^ (d.wrapping_add(1)).wrapping_mul(0x85eb_ca6b)));
         ((scrambled >> 8) as f32) * (1.0 / 16_777_216.0)
+    }
+
+    /// Reserve the lens dimensions on pinhole cameras so later samples keep
+    /// their original scrambles without evaluating an unused coordinate pair.
+    #[inline]
+    pub(crate) fn lens_sample(&mut self, has_aperture: bool) -> Vec2 {
+        if has_aperture {
+            self.next_2d()
+        } else {
+            self.dim = self.dim.wrapping_add(2);
+            Vec2::ZERO
+        }
     }
 
     #[inline(always)]
@@ -103,8 +102,8 @@ impl ZSobolSampler {
         self.dim = self.dim.wrapping_add(2);
         let pair_seed = hash_u32(self.seed ^ d.wrapping_mul(0x9e37_79b9));
         let idx = owen_scramble(self.morton_idx, pair_seed);
-        let x = owen_scramble(sobol_1d(idx, 0), hash_u32(pair_seed ^ 0x517c_c1b7));
-        let y = owen_scramble(sobol_1d(idx, 1), hash_u32(pair_seed ^ 0x6c62_272e));
+        let x = owen_scramble(idx.reverse_bits(), hash_u32(pair_seed ^ 0x517c_c1b7));
+        let y = owen_scramble(sobol_second(idx), hash_u32(pair_seed ^ 0x6c62_272e));
         Vec2::new(
             ((x >> 8) as f32) * (1.0 / 16_777_216.0),
             ((y >> 8) as f32) * (1.0 / 16_777_216.0),
@@ -230,8 +229,39 @@ impl<'a, T> PixelPlane<'a, T> {
 }
 
 #[cfg(test)]
-mod pixel_plane_tests {
-    use super::{parallel_for_chunks, PixelPlane};
+mod tests {
+    use super::{parallel_for_chunks, sobol_second, PixelPlane, ZSobolSampler};
+
+    #[test]
+    fn pinhole_preserves_the_subsequent_sample_dimensions() {
+        let mut pinhole = ZSobolSampler::new(10, 20, 3, 5, 42);
+        let mut lens = pinhole;
+        pinhole.lens_sample(false);
+        lens.lens_sample(true);
+        assert_eq!(pinhole.next_1d(), lens.next_1d());
+        assert_eq!(pinhole.next_2d(), lens.next_2d());
+    }
+
+    #[test]
+    fn second_sobol_coordinate_matches_direction_numbers() {
+        // Each column is obtained by the Sobol direction-number recurrence.
+        let mut direction = 1u32 << 31;
+        for bit in 0..32 {
+            assert_eq!(sobol_second(1 << bit), direction);
+            direction ^= direction >> 1;
+        }
+        for index in [0, 3, 0x1234_5678, u32::MAX] {
+            let mut direction = 1u32 << 31;
+            let mut expected = 0;
+            for bit in 0..32 {
+                if index & (1 << bit) != 0 {
+                    expected ^= direction;
+                }
+                direction ^= direction >> 1;
+            }
+            assert_eq!(sobol_second(index), expected);
+        }
+    }
 
     #[test]
     fn partial_tiles_write_their_own_pixels() {

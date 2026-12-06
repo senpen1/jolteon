@@ -3,6 +3,7 @@
 
 #![cfg(target_os = "macos")]
 
+use crate::upload::{BlasMeshDesc, TlasInstanceDesc};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 
@@ -24,6 +25,17 @@ pub struct MTLAccelerationStructureSizes {
     pub build_scratch_buffer_size: usize,
     pub refit_scratch_buffer_size: usize,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MetalInstanceDescriptor {
+    columns: [[f32; 3]; 4],
+    options: u32,
+    mask: u32,
+    intersection_function_table_offset: u32,
+    acceleration_structure_index: u32,
+}
+const _: () = assert!(std::mem::size_of::<MetalInstanceDescriptor>() == 64);
 
 /// Bindable compute kernel argument (`MTLBuffer` or `MTLAccelerationStructure`).
 #[derive(Clone, Copy)]
@@ -145,106 +157,217 @@ impl MetalDevice {
         f(self.raw, sel("supportsRaytracing")) != 0
     }
 
-    /// Build a native Metal 3 Hardware BVH (`MTLPrimitiveAccelerationStructure`) from flat triangle positions `[p0, p1, p2, ...]`.
-    pub fn build_triangle_acceleration_structure(
+    /// Build a 2-level Metal 3 Hardware BLAS/TLAS (`MTLInstanceAccelerationStructure`) in one
+    /// unified command buffer, running `on_gpu_busy` on the CPU while the GPU builds the BVH.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_instanced_acceleration_structure_with_overlap<T, F>(
         &self,
         queue: &MetalCommandQueue,
-        verts_xyz: &[[f32; 3]],
-        tri_count: usize,
-    ) -> Result<MetalAccelerationStructure, String> {
+        vbuf: &MetalBuffer,
+        ibuf: &MetalBuffer,
+        meshes: &[BlasMeshDesc],
+        instances: &[TlasInstanceDesc],
+        on_gpu_busy: F,
+    ) -> Result<(MetalAccelerationStructure, T), String>
+    where
+        F: FnOnce() -> Result<T, String>,
+    {
         let _pool = AutoreleasePool::new();
-        if tri_count == 0 || verts_xyz.len() < tri_count * 3 {
-            return Err("Metal HW-BVH: empty triangle list".into());
+        if meshes.is_empty() || instances.is_empty() {
+            return Err("Metal HW-BVH: empty mesh or instance list".into());
         }
-        // Upload flat world-space vertex positions (temporary; accel structure does not retain vbuf after build)
-        let vbuf = self.new_buffer_from_slice(verts_xyz)?;
         unsafe {
             let tri_cls = objc_getClass(c"MTLAccelerationStructureTriangleGeometryDescriptor".as_ptr());
-            if tri_cls.is_null() {
-                return Err("Metal HW-BVH: MTLAccelerationStructureTriangleGeometryDescriptor unavailable".into());
-            }
-            let geom_desc = msg0_id(tri_cls, sel("descriptor"));
-            if geom_desc.is_null() {
-                return Err("Metal HW-BVH: geometry descriptor creation failed".into());
+            let prim_cls = objc_getClass(c"MTLPrimitiveAccelerationStructureDescriptor".as_ptr());
+            let inst_cls = objc_getClass(c"MTLInstanceAccelerationStructureDescriptor".as_ptr());
+            let nsarray_cls = objc_getClass(c"NSArray".as_ptr());
+            if tri_cls.is_null() || prim_cls.is_null() || inst_cls.is_null() || nsarray_cls.is_null() {
+                return Err("Metal HW-BVH: acceleration structure classes unavailable".into());
             }
 
             let set_usize: extern "C" fn(Id, Sel, usize) = std::mem::transmute(objc_msgSend as *const c_void);
             let set_bool: extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc_msgSend as *const c_void);
-
-            msg1_void(geom_desc, sel("setVertexBuffer:"), vbuf.raw);
-            set_usize(geom_desc, sel("setVertexBufferOffset:"), 0);
-            set_usize(geom_desc, sel("setVertexFormat:"), 30); // MTLAttributeFormatFloat3 = 30
-            set_usize(geom_desc, sel("setVertexStride:"), 12); // 3 * sizeof(f32)
-            set_usize(geom_desc, sel("setTriangleCount:"), tri_count);
-            set_bool(geom_desc, sel("setOpaque:"), 1);
-
-            let nsarray_cls = objc_getClass(c"NSArray".as_ptr());
-            let geom_arr = msg1_id(nsarray_cls, sel("arrayWithObject:"), geom_desc);
-
-            let prim_cls = objc_getClass(c"MTLPrimitiveAccelerationStructureDescriptor".as_ptr());
-            let accel_desc = msg0_id(prim_cls, sel("descriptor"));
-            msg1_void(accel_desc, sel("setGeometryDescriptors:"), geom_arr);
-
             let get_sizes: extern "C" fn(Id, Sel, Id) -> MTLAccelerationStructureSizes =
                 std::mem::transmute(objc_msgSend as *const c_void);
-            let sizes = get_sizes(self.raw, sel("accelerationStructureSizesWithDescriptor:"), accel_desc);
-
             let new_accel: extern "C" fn(Id, Sel, usize) -> Id =
                 std::mem::transmute(objc_msgSend as *const c_void);
-            let accel = new_accel(
-                self.raw,
-                sel("newAccelerationStructureWithSize:"),
-                sizes.acceleration_structure_size.max(256),
-            );
-            if accel.is_null() {
-                return Err("Metal HW-BVH: newAccelerationStructureWithSize failed".into());
-            }
-
-            // Allocate private GPU scratch buffer (`MTLResourceStorageModePrivate = 32`)
             let new_buf: extern "C" fn(Id, Sel, usize, usize) -> Id =
                 std::mem::transmute(objc_msgSend as *const c_void);
-            let scratch_raw = new_buf(
-                self.raw,
-                sel("newBufferWithLength:options:"),
-                sizes.build_scratch_buffer_size.max(256),
-                32,
-            );
-            if scratch_raw.is_null() {
-                msg0_void(accel, sel("release"));
-                return Err("Metal HW-BVH: scratch buffer allocation failed".into());
-            }
-            let scratch = MetalBuffer {
-                raw: scratch_raw,
-                len: sizes.build_scratch_buffer_size.max(256),
-            };
-
-            let cmd = msg0_id(queue.raw, sel("commandBuffer"));
-            let enc = msg0_id(cmd, sel("accelerationStructureCommandEncoder"));
-            if enc.is_null() {
-                msg0_void(accel, sel("release"));
-                return Err("Metal HW-BVH: accelerationStructureCommandEncoder returned nil".into());
-            }
             let build_fn: extern "C" fn(Id, Sel, Id, Id, Id, usize) =
                 std::mem::transmute(objc_msgSend as *const c_void);
+
+            // 1. Allocate one BLAS per unique mesh and compute parallel scratch offsets.
+            let mut blases: Vec<Id> = Vec::with_capacity(meshes.len());
+            let mut blas_descs: Vec<(Id, usize)> = Vec::with_capacity(meshes.len());
+            let mut max_single_scratch = 256usize;
+
+            for m in meshes {
+                let geom_desc = msg0_id(tri_cls, sel("descriptor"));
+                msg1_void(geom_desc, sel("setVertexBuffer:"), vbuf.raw);
+                set_usize(geom_desc, sel("setVertexBufferOffset:"), m.vert_offset * 32);
+                set_usize(geom_desc, sel("setVertexFormat:"), 30); // MTLAttributeFormatFloat3 = 30
+                set_usize(geom_desc, sel("setVertexStride:"), 32); // sizeof(GpuVertex)
+                msg1_void(geom_desc, sel("setIndexBuffer:"), ibuf.raw);
+                set_usize(geom_desc, sel("setIndexBufferOffset:"), m.tri_offset * 12);
+                set_usize(geom_desc, sel("setIndexType:"), 1); // MTLIndexTypeUInt32 = 1
+                set_usize(geom_desc, sel("setTriangleCount:"), m.tri_count);
+                set_bool(geom_desc, sel("setOpaque:"), u8::from(m.opaque));
+
+                let geom_arr = msg1_id(nsarray_cls, sel("arrayWithObject:"), geom_desc);
+                let accel_desc = msg0_id(prim_cls, sel("descriptor"));
+                msg1_void(accel_desc, sel("setGeometryDescriptors:"), geom_arr);
+                if m.tri_count >= 100_000 {
+                    // MTLAccelerationStructureUsagePreferFastBuild = (1 << 1)
+                    set_usize(accel_desc, sel("setUsage:"), 1 << 1);
+                }
+
+                let sizes = get_sizes(self.raw, sel("accelerationStructureSizesWithDescriptor:"), accel_desc);
+                let blas = new_accel(
+                    self.raw,
+                    sel("newAccelerationStructureWithSize:"),
+                    sizes.acceleration_structure_size.max(256),
+                );
+                if blas.is_null() {
+                    for b in blases {
+                        msg0_void(b, sel("release"));
+                    }
+                    return Err("Metal HW-BVH: BLAS allocation failed".into());
+                }
+                let scratch_aligned = (sizes.build_scratch_buffer_size.max(256) + 255) & !255;
+                max_single_scratch = max_single_scratch.max(scratch_aligned);
+                blases.push(blas);
+                blas_descs.push((accel_desc, scratch_aligned));
+            }
+
+            // 2. Prepare TLAS descriptor & buffers before committing a single unified command buffer.
+            let metal_insts: Vec<MetalInstanceDescriptor> = instances
+                .iter()
+                .map(|inst| {
+                    let c = inst.transform.cols;
+                    // MTLAccelerationStructureInstanceOptionDisableTriangleCulling = 1,
+                    // Opaque = 4, NonOpaque = 8
+                    let opts = 1u32 | if inst.opaque { 4u32 } else { 8u32 };
+                    MetalInstanceDescriptor {
+                        columns: [
+                            [c[0][0], c[0][1], c[0][2]],
+                            [c[1][0], c[1][1], c[1][2]],
+                            [c[2][0], c[2][1], c[2][2]],
+                            [c[3][0], c[3][1], c[3][2]],
+                        ],
+                        options: opts,
+                        mask: inst.mask,
+                        intersection_function_table_offset: 0,
+                        acceleration_structure_index: inst.blas_index,
+                    }
+                })
+                .collect();
+            let inst_buf = self.new_buffer_from_slice(&metal_insts)?;
+            let array_with_objs: extern "C" fn(Id, Sel, *const Id, usize) -> Id =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let blas_array = array_with_objs(
+                nsarray_cls,
+                sel("arrayWithObjects:count:"),
+                blases.as_ptr(),
+                blases.len(),
+            );
+
+            let tlas_desc = msg0_id(inst_cls, sel("descriptor"));
+            msg1_void(tlas_desc, sel("setInstanceDescriptorBuffer:"), inst_buf.raw);
+            set_usize(tlas_desc, sel("setInstanceDescriptorBufferOffset:"), 0);
+            set_usize(tlas_desc, sel("setInstanceDescriptorStride:"), 64);
+            set_usize(tlas_desc, sel("setInstanceCount:"), metal_insts.len());
+            msg1_void(tlas_desc, sel("setInstancedAccelerationStructures:"), blas_array);
+
+            let tlas_sizes = get_sizes(self.raw, sel("accelerationStructureSizesWithDescriptor:"), tlas_desc);
+            let tlas = new_accel(
+                self.raw,
+                sel("newAccelerationStructureWithSize:"),
+                tlas_sizes.acceleration_structure_size.max(256),
+            );
+            if tlas.is_null() {
+                for b in blases {
+                    msg0_void(b, sel("release"));
+                }
+                return Err("Metal HW-BVH: TLAS allocation failed".into());
+            }
+            let tlas_scratch_aligned = (tlas_sizes.build_scratch_buffer_size.max(256) + 255) & !255;
+
+            const SCRATCH_BUDGET: usize = 64 * 1024 * 1024;
+            let total_scratch: usize = blas_descs.iter().map(|&(_, s)| s).sum();
+            let scratch_cap = total_scratch
+                .min(SCRATCH_BUDGET.max(max_single_scratch))
+                .max(tlas_scratch_aligned);
+            let scratch_raw = new_buf(self.raw, sel("newBufferWithLength:options:"), scratch_cap, 32);
+            if scratch_raw.is_null() {
+                msg0_void(tlas, sel("release"));
+                for b in blases {
+                    msg0_void(b, sel("release"));
+                }
+                return Err("Metal HW-BVH: BLAS/TLAS scratch allocation failed".into());
+            }
+            let scratch = MetalBuffer { raw: scratch_raw, len: scratch_cap };
+
+            // 3. Encode all BLAS batches + TLAS into ONE command buffer and overlap CPU upload while GPU builds!
+            let cmd = msg0_id(queue.raw, sel("commandBuffer"));
+            let mut cursor = 0usize;
+            while cursor < blases.len() {
+                let enc = msg0_id(cmd, sel("accelerationStructureCommandEncoder"));
+                let mut offset = 0usize;
+                while cursor < blases.len() {
+                    let (desc, sz) = blas_descs[cursor];
+                    if offset > 0 && offset + sz > scratch_cap {
+                        break;
+                    }
+                    build_fn(
+                        enc,
+                        sel("buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:"),
+                        blases[cursor],
+                        desc,
+                        scratch.raw,
+                        offset,
+                    );
+                    offset += sz;
+                    cursor += 1;
+                }
+                msg0_void(enc, sel("endEncoding"));
+            }
+
+            let tlas_enc = msg0_id(cmd, sel("accelerationStructureCommandEncoder"));
             build_fn(
-                enc,
+                tlas_enc,
                 sel("buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:"),
-                accel,
-                accel_desc,
+                tlas,
+                tlas_desc,
                 scratch.raw,
                 0,
             );
-            msg0_void(enc, sel("endEncoding"));
+            msg0_void(tlas_enc, sel("endEncoding"));
             msg0_void(cmd, sel("commit"));
-            msg0_void(cmd, sel("waitUntilCompleted"));
 
+            // Overlap zero-copy texture + material/light/env upload while the GPU builds BLASes + TLAS!
+            let overlapped = on_gpu_busy();
+
+            msg0_void(cmd, sel("waitUntilCompleted"));
             let err = msg0_id(cmd, sel("error"));
             if !err.is_null() {
                 let msg = nserror_to_string(err);
-                msg0_void(accel, sel("release"));
-                return Err(format!("Metal HW-BVH build failed: {msg}"));
+                msg0_void(tlas, sel("release"));
+                for b in blases {
+                    msg0_void(b, sel("release"));
+                }
+                return Err(format!("Metal HW-BVH BLAS/TLAS build failed: {msg}"));
             }
-            Ok(MetalAccelerationStructure { raw: accel })
+            let extra = match overlapped {
+                Ok(v) => v,
+                Err(e) => {
+                    msg0_void(tlas, sel("release"));
+                    for b in blases {
+                        msg0_void(b, sel("release"));
+                    }
+                    return Err(e);
+                }
+            };
+            Ok((MetalAccelerationStructure { raw: tlas, blases }, extra))
         }
     }
 
@@ -261,6 +384,10 @@ impl MetalDevice {
         let raw = f(self.raw, sel("newBufferWithLength:options:"), len, 0);
         if raw.is_null() { return Err(format!("Metal: failed to allocate {len} B buffer")); }
         Ok(MetalBuffer { raw, len })
+    }
+
+    pub(crate) fn new_readback_buffer(&self, len: usize) -> Result<MetalBuffer, String> {
+        self.new_buffer_empty(len)
     }
 
     /// Create Unified Memory shared buffer initialized from a Rust slice.
@@ -383,10 +510,18 @@ impl Drop for MetalBuffer {
 
 pub struct MetalAccelerationStructure {
     raw: Id,
+    blases: Vec<Id>,
 }
 
 impl Drop for MetalAccelerationStructure {
-    fn drop(&mut self) { unsafe { msg0_void(self.raw, sel("release")); } }
+    fn drop(&mut self) {
+        unsafe {
+            msg0_void(self.raw, sel("release"));
+            for &b in &self.blases {
+                msg0_void(b, sel("release"));
+            }
+        }
+    }
 }
 
 pub struct MetalCommandQueue {
@@ -398,10 +533,18 @@ unsafe fn bind_metal_args(enc: Id, args: &[MetalArg<'_>]) {
         std::mem::transmute(objc_msgSend as *const c_void);
     let set_accel: extern "C" fn(Id, Sel, Id, usize) =
         std::mem::transmute(objc_msgSend as *const c_void);
+    let use_resources: extern "C" fn(Id, Sel, *const Id, usize, usize) =
+        std::mem::transmute(objc_msgSend as *const c_void);
     for (idx, arg) in args.iter().enumerate() {
         match *arg {
             MetalArg::Buffer(b) => set_buf(enc, sel("setBuffer:offset:atIndex:"), b.raw, 0, idx),
-            MetalArg::Accel(a) => set_accel(enc, sel("setAccelerationStructure:atBufferIndex:"), a.raw, idx),
+            MetalArg::Accel(a) => {
+                set_accel(enc, sel("setAccelerationStructure:atBufferIndex:"), a.raw, idx);
+                if !a.blases.is_empty() {
+                    // Metal requires explicit residency tracking for BLASes referenced by a TLAS.
+                    use_resources(enc, sel("useResources:count:usage:"), a.blases.as_ptr(), a.blases.len(), 1);
+                }
+            }
         }
     }
 }
@@ -437,6 +580,10 @@ impl MetalCommandQueue {
             msg0_void(enc, sel("endEncoding"));
             msg0_void(cmd, sel("commit"));
             msg0_void(cmd, sel("waitUntilCompleted"));
+            let error = msg0_id(cmd, sel("error"));
+            if !error.is_null() {
+                return Err(format!("Metal compute failed: {}", nserror_to_string(error)));
+            }
             Ok(())
         }
     }
@@ -472,6 +619,10 @@ impl MetalCommandQueue {
             msg0_void(enc, sel("endEncoding"));
             msg0_void(cmd, sel("commit"));
             msg0_void(cmd, sel("waitUntilCompleted"));
+            let error = msg0_id(cmd, sel("error"));
+            if !error.is_null() {
+                return Err(format!("Metal compute failed: {}", nserror_to_string(error)));
+            }
             Ok(())
         }
     }

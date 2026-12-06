@@ -1,4 +1,4 @@
-//! Zero-ML Denoising, Analytical Zero-LUT Color Science & Physical Post-FX:
+//! Zero-ML Denoising, Color Management & Physical Post-FX:
 //! - Firefly 3×3 cross-bilateral luminance median clamp
 //! - Still-Frame Welford-Variance Edge-Avoiding À-Trous (`SVGF-Still`) + albedo demod + part-ID guard
 //! - Dual Kawase Bloom with Karis firefly-free Mip 0→1 average
@@ -525,8 +525,38 @@ pub fn apply_tonemap(c: Vec3, tm: ToneMapper) -> Vec3 {
         ToneMapper::Agx | ToneMapper::AgxPunchy | ToneMapper::AgxHighContrast => tonemap_agx(c, tm),
         ToneMapper::PbrNeutral => tonemap_pbr_neutral(c),
         ToneMapper::AcesFitted => tonemap_aces_fitted(c),
+        ToneMapper::Filmic => tonemap_filmic(c),
         ToneMapper::Standard => c.clamp(0.0, 1.0),
     }
+}
+
+include!("filmic_lut.rs");
+
+/// Neutral Filmic in Blender's log2 allocation. Its symmetric desaturation cube
+/// depends only on the channel and the brightest channel. The two triangles in
+/// each grid cell reproduce the cube's tetrahedral interpolation.
+fn tonemap_filmic(c: Vec3) -> Vec3 {
+    let log = |v: f32| ((v.max(1e-10).log2() + 12.473_931) * (32.0 / 25.0)).clamp(0.0, 32.0);
+    let peak = log(c.max_elem());
+    let row = (peak as usize).min(31);
+    let fy = peak - row as f32;
+    let channel = |v| {
+        let x = log(v);
+        let col = (x as usize).min(31);
+        let fx = x - col as f32;
+        let i = row * 33 + col;
+        let at = |n: usize| FILMIC_LUT[n] as f32;
+        let level = if fy >= fx {
+            (1.0 - fy) * at(i) + (fy - fx) * at(i + 33) + fx * at(i + 34)
+        } else {
+            (1.0 - fx) * at(i) + (fx - fy) * at(i + 1) + fy * at(i + 34)
+        };
+        let t = (level * (512.0 / (65535.0 * 0.66))).clamp(0.0, 512.0);
+        let j = (t as usize).min(511);
+        let a = at(1089 + j);
+        jolteon_ir::srgb_to_linear((a + (at(1090 + j) - a) * (t - j as f32)) / 65535.0)
+    };
+    Vec3::new(channel(c.x), channel(c.y), channel(c.z))
 }
 
 /// Convert scene-referred linear HDR buffer to display-referred 8-bit sRGB RGBA with 1-LSB dithering (parallel rows).

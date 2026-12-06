@@ -15,7 +15,7 @@ use jolteon_bvh::{SceneBvh, WorldTri};
 use jolteon_ir::{
     Camera, CameraProjection, Light, LightKind, RenderConfig, Scene, Vec2, Vec3, INV_PI, PI, TAU,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const TILE_SIZE: usize = 64;
 
@@ -70,54 +70,66 @@ impl ShadowMap {
         let z_max = radius * 5.0;
         let half_extent = radius * 1.15;
 
-        let mut depth = vec![0.0f32; size * size];
+        let depth_atomic: Vec<AtomicU32> = (0..size * size).map(|_| AtomicU32::new(0)).collect();
         let s_f = size as f32;
         let inv_2h = 0.5 / half_extent;
         let inv_zrange = 1.0 / (z_max - z_min).max(1e-4);
 
-        for tri in &bvh.tris {
-            let (p0, p1, p2) = tri.positions(scene);
-            let pts = [p0, p1, p2];
-            let mut sx = [0.0f32; 3];
-            let mut sy = [0.0f32; 3];
-            let mut rz = [0.0f32; 3];
-            for k in 0..3 {
-                let rel = pts[k] - origin;
-                let lx = rel.dot(right);
-                let ly = rel.dot(up);
-                let lz = rel.dot(dir);
-                sx[k] = (lx * inv_2h + 0.5) * s_f;
-                sy[k] = (0.5 - ly * inv_2h) * s_f;
-                // Reverse-Z linear ortho depth: 1.0 at z_min, 0.0 at z_max
-                rz[k] = (1.0 - (lz - z_min) * inv_zrange).clamp(0.0, 1.0);
-            }
-            let min_x = (sx[0].min(sx[1]).min(sx[2]).floor() as i32).max(0);
-            let max_x = (sx[0].max(sx[1]).max(sx[2]).ceil() as i32).min(size as i32 - 1);
-            let min_y = (sy[0].min(sy[1]).min(sy[2]).floor() as i32).max(0);
-            let max_y = (sy[0].max(sy[1]).max(sy[2]).ceil() as i32).min(size as i32 - 1);
-            if min_x > max_x || min_y > max_y { continue; }
+        const SM_CHUNK: usize = 4096;
+        let n_chunks = bvh.tris.len().div_ceil(SM_CHUNK);
+        parallel_for_chunks(n_chunks, |ci| {
+            let start = ci * SM_CHUNK;
+            let end = (start + SM_CHUNK).min(bvh.tris.len());
+            for tri in &bvh.tris[start..end] {
+                let (p0, p1, p2) = tri.positions(scene);
+                let pts = [p0, p1, p2];
+                let mut sx = [0.0f32; 3];
+                let mut sy = [0.0f32; 3];
+                let mut rz = [0.0f32; 3];
+                for k in 0..3 {
+                    let rel = pts[k] - origin;
+                    let lx = rel.dot(right);
+                    let ly = rel.dot(up);
+                    let lz = rel.dot(dir);
+                    sx[k] = (lx * inv_2h + 0.5) * s_f;
+                    sy[k] = (0.5 - ly * inv_2h) * s_f;
+                    // Reverse-Z linear ortho depth: 1.0 at z_min, 0.0 at z_max
+                    rz[k] = (1.0 - (lz - z_min) * inv_zrange).clamp(0.0, 1.0);
+                }
+                let min_x = (sx[0].min(sx[1]).min(sx[2]).floor() as i32).max(0);
+                let max_x = (sx[0].max(sx[1]).max(sx[2]).ceil() as i32).min(size as i32 - 1);
+                let min_y = (sy[0].min(sy[1]).min(sy[2]).floor() as i32).max(0);
+                let max_y = (sy[0].max(sy[1]).max(sy[2]).ceil() as i32).min(size as i32 - 1);
+                if min_x > max_x || min_y > max_y { continue; }
 
-            let area = edge_fn(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2]);
-            if area.abs() < 1e-4 { continue; }
-            let inv_area = 1.0 / area;
+                let area = edge_fn(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2]);
+                if area.abs() < 1e-4 { continue; }
+                let inv_area = 1.0 / area;
 
-            for py in min_y..=max_y {
-                let y = py as f32 + 0.5;
-                for px in min_x..=max_x {
-                    let x = px as f32 + 0.5;
-                    let w0 = edge_fn(sx[1], sy[1], sx[2], sy[2], x, y) * inv_area;
-                    let w1 = edge_fn(sx[2], sy[2], sx[0], sy[0], x, y) * inv_area;
-                    let w2 = 1.0 - w0 - w1;
-                    if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                        let z = w0 * rz[0] + w1 * rz[1] + w2 * rz[2];
-                        let idx = py as usize * size + px as usize;
-                        if z > depth[idx] {
-                            depth[idx] = z;
+                for py in min_y..=max_y {
+                    let y = py as f32 + 0.5;
+                    for px in min_x..=max_x {
+                        let x = px as f32 + 0.5;
+                        let w0 = edge_fn(sx[1], sy[1], sx[2], sy[2], x, y) * inv_area;
+                        let w1 = edge_fn(sx[2], sy[2], sx[0], sy[0], x, y) * inv_area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                            let z = (w0 * rz[0] + w1 * rz[1] + w2 * rz[2]).max(0.0);
+                            let z_bits = z.to_bits();
+                            let idx = py as usize * size + px as usize;
+                            // Non-negative f32 bit patterns preserve total order; pre-check avoids contention.
+                            if z_bits > depth_atomic[idx].load(Ordering::Relaxed) {
+                                depth_atomic[idx].fetch_max(z_bits, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
             }
-        }
+        });
+        let depth: Vec<f32> = depth_atomic
+            .into_iter()
+            .map(|a| f32::from_bits(a.into_inner()))
+            .collect();
 
         Some(Self { size, depth, origin, right, up, dir, half_extent, z_min, z_max, light_radius })
     }
@@ -196,95 +208,121 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
     // Pass 1: Tight-frustum Reverse-Z Shadow Map for primary key light (if any)
     let shadow_map = scene.lights.first().and_then(|l| ShadowMap::build(scene, bvh, l, 512));
 
-    // Pass 2: Vertex Transform + Frustum Clip + 64×64 Tile Binning
+    // Pass 2: Parallel Vertex Transform + Frustum Clip + 64×64 Tile Binning
     let tiles_x = (w + TILE_SIZE - 1) / TILE_SIZE;
     let tiles_y = (h + TILE_SIZE - 1) / TILE_SIZE;
-    let mut bins: Vec<Vec<u32>> = vec![Vec::new(); tiles_x * tiles_y];
-    let mut proj_tris: Vec<ProjectedTri> = Vec::with_capacity(bvh.tris.len());
+    const PROJ_CHUNK: usize = 4096;
+    let n_chunks = bvh.tris.len().div_ceil(PROJ_CHUNK);
+    let mut chunk_proj: Vec<Vec<ProjectedTri>> = (0..n_chunks).map(|_| Vec::new()).collect();
+    let cp_ptr = chunk_proj.as_mut_ptr() as usize;
 
-    let clip_and_emit_tri = |p0: Vec3, p1: Vec3, p2: Vec3, ti: u32, proj_tris: &mut Vec<ProjectedTri>, bins: &mut [Vec<u32>]| {
-        // Transform vertices into camera view-space (vx=right, vy=up, vz=forward)
+    parallel_for_chunks(n_chunks, |ci| {
+        let start = ci * PROJ_CHUNK;
+        let end = (start + PROJ_CHUNK).min(bvh.tris.len());
+        let mut local_proj = Vec::with_capacity((end - start).min(1024));
+        let zn = scene.camera.z_near;
+        let cam_pos = scene.camera.pos;
+        let shift_x = scene.camera.shift_x;
+        let shift_y = scene.camera.shift_y;
+        let proj = scene.camera.projection;
+        let z_far = scene.camera.z_far;
+        let wf = w as f32;
+        let hf = h as f32;
+
         let to_view = |p: Vec3| -> Vec3 {
-            let rel = p - scene.camera.pos;
+            let rel = p - cam_pos;
             Vec3::new(rel.dot(cam_r), rel.dot(cam_u), rel.dot(cam_f))
         };
-        let zn = scene.camera.z_near;
-        let poly_in = [to_view(p0), to_view(p1), to_view(p2)];
-        // Sutherland-Hodgman near-plane clip (`vz >= z_near`) -> 0, 3, or 4 vertices
-        let mut poly = [Vec3::ZERO; 4];
-        let mut n_poly = 0usize;
-        for i in 0..3 {
-            let a = poly_in[i];
-            let b = poly_in[(i + 1) % 3];
-            let a_in = a.z >= zn;
-            let b_in = b.z >= zn;
-            if a_in {
-                poly[n_poly] = a;
-                n_poly += 1;
-            }
-            if a_in != b_in {
-                let t = (zn - a.z) / (b.z - a.z);
-                poly[n_poly] = a + (b - a) * t;
-                n_poly += 1;
-            }
-        }
-        if n_poly < 3 { return; }
-
         let proj_v = |v: Vec3| -> (f32, f32, f32) {
-            let (ndc_x, ndc_y, rev_z) = match scene.camera.projection {
+            let (ndc_x, ndc_y, rev_z) = match proj {
                 CameraProjection::Perspective => {
                     let iw = 1.0 / v.z.max(zn);
-                    let nx = v.x * iw / half_w - 2.0 * scene.camera.shift_x;
-                    let ny = v.y * iw / half_h - 2.0 * scene.camera.shift_y;
+                    let nx = v.x * iw / half_w - 2.0 * shift_x;
+                    let ny = v.y * iw / half_h - 2.0 * shift_y;
                     (nx, ny, (zn * iw).clamp(1e-7, 1.0))
                 }
                 CameraProjection::Orthographic { ortho_scale } => {
                     let hw = ortho_scale * 0.5;
                     let hh = hw / aspect.max(0.01);
-                    let nx = v.x / hw - 2.0 * scene.camera.shift_x;
-                    let ny = v.y / hh - 2.0 * scene.camera.shift_y;
-                    let rz = (1.0 - (v.z - zn) / (scene.camera.z_far - zn).max(1.0)).clamp(1e-7, 1.0);
+                    let nx = v.x / hw - 2.0 * shift_x;
+                    let ny = v.y / hh - 2.0 * shift_y;
+                    let rz = (1.0 - (v.z - zn) / (z_far - zn).max(1.0)).clamp(1e-7, 1.0);
                     (nx, ny, rz)
                 }
             };
-            (0.5 * (ndc_x + 1.0) * w as f32, 0.5 * (1.0 - ndc_y) * h as f32, rev_z)
+            (0.5 * (ndc_x + 1.0) * wf, 0.5 * (1.0 - ndc_y) * hf, rev_z)
         };
 
-        let pv0 = proj_v(poly[0]);
-        for k in 1..(n_poly - 1) {
-            let pv1 = proj_v(poly[k]);
-            let pv2 = proj_v(poly[k + 1]);
-            let min_x = (pv0.0.min(pv1.0).min(pv2.0).floor() as i32).max(0);
-            let max_x = (pv0.0.max(pv1.0).max(pv2.0).ceil() as i32).min(w as i32 - 1);
-            let min_y = (pv0.1.min(pv1.1).min(pv2.1).floor() as i32).max(0);
-            let max_y = (pv0.1.max(pv1.1).max(pv2.1).ceil() as i32).min(h as i32 - 1);
-            if min_x > max_x || min_y > max_y { continue; }
-            let area = edge_fn(pv0.0, pv0.1, pv1.0, pv1.1, pv2.0, pv2.1);
-            if area.abs() < 1e-4 { continue; }
+        for ti in start..end {
+            let (p0, p1, p2) = bvh.tris[ti].positions(scene);
+            let poly_in = [to_view(p0), to_view(p1), to_view(p2)];
+            // Fast all-behind-near rejection
+            if poly_in[0].z < zn && poly_in[1].z < zn && poly_in[2].z < zn {
+                continue;
+            }
+            let mut poly = [Vec3::ZERO; 4];
+            let mut n_poly = 0usize;
+            for i in 0..3 {
+                let a = poly_in[i];
+                let b = poly_in[(i + 1) % 3];
+                let a_in = a.z >= zn;
+                let b_in = b.z >= zn;
+                if a_in {
+                    poly[n_poly] = a;
+                    n_poly += 1;
+                }
+                if a_in != b_in {
+                    let t = (zn - a.z) / (b.z - a.z);
+                    poly[n_poly] = a + (b - a) * t;
+                    n_poly += 1;
+                }
+            }
+            if n_poly < 3 { continue; }
 
+            let pv0 = proj_v(poly[0]);
+            for k in 1..(n_poly - 1) {
+                let pv1 = proj_v(poly[k]);
+                let pv2 = proj_v(poly[k + 1]);
+                let min_x = (pv0.0.min(pv1.0).min(pv2.0).floor() as i32).max(0);
+                let max_x = (pv0.0.max(pv1.0).max(pv2.0).ceil() as i32).min(w as i32 - 1);
+                let min_y = (pv0.1.min(pv1.1).min(pv2.1).floor() as i32).max(0);
+                let max_y = (pv0.1.max(pv1.1).max(pv2.1).ceil() as i32).min(h as i32 - 1);
+                if min_x > max_x || min_y > max_y { continue; }
+                let area = edge_fn(pv0.0, pv0.1, pv1.0, pv1.1, pv2.0, pv2.1);
+                if area.abs() < 1e-4 { continue; }
+
+                local_proj.push(ProjectedTri {
+                    sx: [pv0.0, pv1.0, pv2.0],
+                    sy: [pv0.1, pv1.1, pv2.1],
+                    rev_z: [pv0.2, pv1.2, pv2.2],
+                    min_x, max_x, min_y, max_y,
+                    tri_idx: ti as u32,
+                });
+            }
+        }
+        // SAFETY: Each chunk index `ci` is unique across worker iterations.
+        unsafe {
+            *(cp_ptr as *mut Vec<ProjectedTri>).add(ci) = local_proj;
+        }
+    });
+
+    let total_proj: usize = chunk_proj.iter().map(Vec::len).sum();
+    let mut proj_tris: Vec<ProjectedTri> = Vec::with_capacity(total_proj);
+    let mut bins: Vec<Vec<u32>> = vec![Vec::new(); tiles_x * tiles_y];
+    for chunk in chunk_proj {
+        for pt in chunk {
             let p_idx = proj_tris.len() as u32;
-            proj_tris.push(ProjectedTri {
-                sx: [pv0.0, pv1.0, pv2.0],
-                sy: [pv0.1, pv1.1, pv2.1],
-                rev_z: [pv0.2, pv1.2, pv2.2],
-                min_x, max_x, min_y, max_y,
-                tri_idx: ti,
-            });
-            let tx0 = (min_x as usize) / TILE_SIZE;
-            let tx1 = (max_x as usize) / TILE_SIZE;
-            let ty0 = (min_y as usize) / TILE_SIZE;
-            let ty1 = (max_y as usize) / TILE_SIZE;
+            let tx0 = (pt.min_x as usize) / TILE_SIZE;
+            let tx1 = (pt.max_x as usize) / TILE_SIZE;
+            let ty0 = (pt.min_y as usize) / TILE_SIZE;
+            let ty1 = (pt.max_y as usize) / TILE_SIZE;
+            proj_tris.push(pt);
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
                     bins[ty * tiles_x + tx].push(p_idx);
                 }
             }
         }
-    };
-
-    for (ti, tri) in bvh.tris.iter().enumerate() {
-        let (p0, p1, p2) = tri.positions(scene);
-        clip_and_emit_tri(p0, p1, p2, ti as u32, &mut proj_tris, &mut bins);
     }
 
     // Pass 3: Two-Level Tiled V-Buffer Rasterization (packed u64 = rev_z_u32 << 32 | tri_idx_plus_1)
@@ -465,7 +503,10 @@ pub fn render_fast_eevee(scene: &Scene, bvh: &SceneBvh, env: &BakedEnv, cfg: &Re
                 // Transmission approximation in Fast mode (refracted env lookup)
                 let trans_ibl = if sp.transmission_weight > 1e-3 {
                     let refr = ray_dir.normalize();
-                    env.eval_specular_ibl(refr, sp.roughness) * sp.transmission_color * sp.transmission_weight * (1.0 - sp.metalness)
+                    let env_color = if sp.dispersion > 0.0 {
+                        sp.refracted_environment(refr, |dir| env.eval_specular_ibl(dir, sp.roughness))
+                    } else { env.eval_specular_ibl(refr, sp.roughness) };
+                    env_color * sp.transmission_color * sp.transmission_weight * (1.0 - sp.metalness)
                 } else {
                     Vec3::ZERO
                 };

@@ -420,3 +420,54 @@ fn test_radiance_hdr_roundtrip_and_ibl_render() {
     let out = render_scene(&scene, &cfg);
     assert!(out.audit.strict_pass, "HDRI render failed strict: {:?}", out.audit.failures);
 }
+
+#[test]
+fn gltf_dispersion_preserves_the_zero_default_and_imports_strength() {
+    let mut scene = jolteon_ir::Scene::default();
+    let json = br#"{"asset":{"version":"2.0"},"materials":[{},{"extensions":{
+        "KHR_materials_transmission":{"transmissionFactor":1},
+        "KHR_materials_dispersion":{"dispersion":0.35}}}]}"#;
+    let start = scene.materials.len();
+    jolteon_cpu::loaders::load_scene_bytes(&mut scene, json, "gltf", "glass").unwrap();
+    assert_eq!(scene.materials[start].pbr.transmission_dispersion, 0.0);
+    assert_eq!(scene.materials[start + 1].pbr.transmission_dispersion, 0.35);
+    let iors = [0, 1, 2].map(|band| jolteon_ir::dispersed_ior(1.5, 0.35, band));
+    assert!(iors[0] < 1.5 && iors[1] == 1.5 && iors[2] > 1.5);
+}
+
+#[test]
+fn dispersive_paths_reproduce_clear_glass_as_band_indices_converge() {
+    let mut scene = build_studio_scene();
+    let mat = scene.objects[1].material_override.unwrap() as usize;
+    scene.materials[mat] = Material::preset("glass");
+    let cfg = RenderConfig {
+        engine: RenderEngineKind::Path, width: 48, height: 48, spp: 16,
+        denoise: jolteon_ir::DenoiseMode::Off, ..RenderConfig::default()
+    };
+    let clear = render_scene(&scene, &cfg).buffers.beauty;
+    scene.materials[mat].pbr.transmission_dispersion = 1e-8;
+    let weak = render_scene(&scene, &cfg).buffers.beauty;
+    assert_eq!(clear, weak, "sub-ULP dispersion introduced color noise");
+    scene.materials[mat].pbr.transmission_dispersion = 4.0;
+    let strong = render_scene(&scene, &cfg).buffers.beauty;
+    assert!(clear.iter().zip(strong).any(|(a, b)| (*a - b).abs().max_elem() > 0.02));
+}
+
+#[test]
+fn filmic_matches_blender_neutral_display_swatches() {
+    // Blender 5.3 save_render, Filmic/None, sRGB display, zero dither.
+    for (linear, expected) in [
+        ([0.0, 0.0, 0.0], [0, 0, 0]),
+        ([0.18, 0.18, 0.18], [128, 128, 128]),
+        ([1.0, 0.18, 0.02], [206, 128, 41]),
+        ([12.0, 0.2, 0.01], [254, 133, 29]),
+        ([4.0, 4.0, 4.0], [242, 242, 242]),
+        ([100.0, 1.0, 1.0], [255, 228, 228]),
+    ] {
+        let result = jolteon_cpu::postfx::apply_tonemap(Vec3::from_array(linear), ToneMapper::Filmic);
+        for (channel, code) in [result.x, result.y, result.z].into_iter().zip(expected) {
+            let actual = (jolteon_ir::linear_to_srgb(channel) * 255.0).round() as i32;
+            assert!((actual - code).abs() <= 1, "Filmic {linear:?} produced {actual}, expected {code}");
+        }
+    }
+}

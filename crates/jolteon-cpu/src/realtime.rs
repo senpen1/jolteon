@@ -305,12 +305,8 @@ pub fn render_realtime_frame_into(
                     irrad_n * sp.fuzz_color * (sp.fuzz_weight * (0.28 + 0.72 * rim) * INV_PI)
                 } else { Vec3::ZERO };
                 let trans_ibl = if sp.transmission_weight > 1e-3 {
-                    let eta = 1.0 / sp.ior.max(1.01);
-                    let cosi = sp.shading_n.dot(wo).clamp(0.0, 1.0);
-                    let k = (1.0 - eta * eta * (1.0 - cosi * cosi)).max(0.0);
-                    let refr_dir = (ray.dir * eta + sp.shading_n * (eta * cosi - k.sqrt())).normalize();
                     let f_glass = fresnel_dielectric(nov, 1.0, sp.ior);
-                    env.eval_specular_ibl_fast(refr_dir, (sp.roughness * 0.5).max(0.01))
+                    sp.refracted_environment(ray.dir, |dir| env.eval_specular_ibl_fast(dir, (sp.roughness * 0.5).max(0.01)))
                         * sp.transmission_color
                         * sp.transmission_weight
                         * (1.0 - f_glass)

@@ -1,0 +1,6 @@
+stage = studio_cyclorama(size=12, color=(0.12, 0.13, 0.16), rough=0.8)
+glass = sphere(0.45, z0=0.0) | move(-0.38, -0.2, 0) | mat("glass", ior=1.55, dispersion=1.2)
+ceramic = sphere(0.54, z0=0.0) | move(0.4, 0.7, 0) | mat("ceramic", shader_file="veined_ceramic.surface")
+rig = env("studio_3point", ev=0.2) + area_light("key", size=(2,2), ev=4.0, temp=5600) | aim(ceramic, az=40, el=35, dist=4)
+camera(lens=60, pos=(0,-4.2,1.25), target=(0,0.15,0.50), fstop=1.4, focus=4.0)
+render(engine="pt", res=(512,512), spp=96, bounces=8, tone="agx", bloom=0)

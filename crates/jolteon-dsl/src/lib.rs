@@ -1,6 +1,8 @@
 //! `jolteon-dsl` — Declarative `Jolteon-Pipe` scene/lighting/render DSL, GBNF grammar, and
 //! transactional `Session` with O(1) CoW checkpoints & auto-rollback on `--strict` failure.
 
+use jolteon_ir::shader;
+
 use jolteon_bvh::SceneBvh;
 use jolteon_cpu::encode::{encode_openexr, encode_png_rgba};
 use jolteon_cpu::fixtures::{
@@ -26,7 +28,8 @@ Sources:
   box(sx, sy, sz, z0=) | sphere(r, z0=) | cyl(r, h, z0=) | torus(R, r, z0=) | plane(size)
   studio_cyclorama(size=20, color=(0.14,0.15,0.17), rough=0.85)
 Object Pipe (|):
-  mat("preset_or_name", base=(r,g,b), metallic=, rough=, aniso=, ior=, trans=, coat=, coat_rough=, fuzz=, irid=, emission=)
+  mat("preset_or_name", from="existing_material", base=(r,g,b), metallic=, rough=, aniso=, ior=, trans=, dispersion=, shader="..." or shader_file="path.surface", coat=, coat_rough=, fuzz=, irid=, emission=)
+  Surface shaders: assignments to base, rough, metallic, coat, ior, dispersion, trans_color, emission; inputs pos, normal, uv. Example: grain=noise(pos*6); rough=0.1+0.5*grain
   place(x=, y=, z=) | ground(z=0) | move(x,y,z) | rot(rx,ry,rz) | scale(s)
   shadow_catcher(true|false) | hero(true|false)
 Lighting & Environment:
@@ -253,8 +256,9 @@ impl Session {
 
     /// Load raw bytes (`.glb`, `.gltf`, `.obj`, `.stl`, `.usda`, `.blend`) directly into the session (works in WASM too!).
     pub fn load_bytes(&mut self, alias: &str, ext: &str, bytes: &[u8]) -> Result<String, String> {
-        self.history.push(self.snapshot());
+        let previous = self.snapshot();
         let objs = load_scene_bytes(&mut self.scene, bytes, ext, alias)?;
+        self.history.push(previous);
         self.vars.insert(alias.to_string(), objs.clone());
         let b = self.scene.hero_bounds(self.config.include_collision_hulls, self.config.lod_level);
         if b.is_valid() && !self.scene.camera_from_asset {
@@ -269,8 +273,9 @@ impl Session {
     /// Load a scene from a filesystem path (supports external `.gltf` `.bin`/`.jpg`/`.png` resources!).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_path(&mut self, alias: &str, path: &std::path::Path) -> Result<String, String> {
-        self.history.push(self.snapshot());
+        let previous = self.snapshot();
         let objs = load_scene_path(&mut self.scene, path, alias)?;
+        self.history.push(previous);
         self.vars.insert(alias.to_string(), objs.clone());
         let b = self.scene.hero_bounds(self.config.include_collision_hulls, self.config.lod_level);
         if b.is_valid() && !self.scene.camera_from_asset {
@@ -293,7 +298,7 @@ impl Session {
         let statements = merge_multiline_statements(code);
         let mut did_render = false;
         for stmt in &statements {
-            if let Err(e) = self.exec_stmt(stmt, &mut did_render) {
+            if let Err(e) = self.exec_stmt(stmt, &mut did_render, None) {
                 if strict {
                     self.restore(prev);
                     self.history.pop();
@@ -324,18 +329,73 @@ impl Session {
     pub fn eval_probe(&mut self, code: &str, strict: bool) -> EvalResult {
         let prev = self.snapshot();
         self.history.push(prev.clone());
-        self.config.strict = strict;
-
-        let statements = merge_multiline_statements(code);
-        let mut did_render = false;
-        for stmt in &statements {
-            if let Err(e) = self.exec_stmt(stmt, &mut did_render) {
+        match self.probe_script(code, strict, None) {
+            Ok(out) => out,
+            Err(summary) => {
                 if strict {
                     self.restore(prev);
                     self.history.pop();
                 }
-                return EvalResult { ok: false, summary: format!("ERR [dsl] {e}"), rendered: false };
+                EvalResult { ok: false, summary, rendered: false }
             }
+        }
+    }
+
+    /// Evaluate an independent still from a named checkpoint, with one undo step.
+    /// The script frames the resting scene before applying its sampled transforms.
+    ///
+    /// # Errors
+    /// An unknown checkpoint, failed import, script error or failed strict audit
+    /// preserves the previously active scene and its exportable image.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn eval_probe_from_checkpoint(
+        &mut self,
+        tag: &str,
+        code: &str,
+        strict: bool,
+        preload: Option<(&str, &std::path::Path)>,
+    ) -> Result<EvalResult, String> {
+        self.eval_probe_transaction(Some(tag), code, strict, preload)
+    }
+
+    /// Apply the optional preload and all script statements as one undoable MCP eval.
+    /// A non-strict audit may commit. Import and script errors always roll back.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn eval_probe_transaction(
+        &mut self,
+        checkpoint: Option<&str>,
+        code: &str,
+        strict: bool,
+        preload: Option<(&str, &std::path::Path)>,
+    ) -> Result<EvalResult, String> {
+        let previous = self.snapshot();
+        let depth = self.history.len();
+        if let Some(tag) = checkpoint {
+            let rest = self.checkpoints.get(tag).cloned()
+                .ok_or_else(|| format!("unknown checkpoint '{tag}'"))?;
+            self.restore(rest);
+        }
+        let result = (|| {
+            if let Some((alias, path)) = preload {
+                self.load_path(alias, path).map_err(|e| format!("load_path failed: {e}"))?;
+            }
+            self.probe_script(code, strict, preload.map(|(_, path)| path))
+        })();
+        self.history.truncate(depth);
+        if result.is_ok() {
+            self.history.push(previous);
+            if checkpoint.is_some() { self.temporal.reset(); }
+        } else {
+            self.restore(previous);
+        }
+        result
+    }
+
+    fn probe_script(&mut self, code: &str, strict: bool, preload: Option<&std::path::Path>) -> Result<EvalResult, String> {
+        self.config.strict = strict;
+        let mut did_render = false;
+        for stmt in merge_multiline_statements(code) {
+            self.exec_stmt(&stmt, &mut did_render, preload).map_err(|e| format!("ERR [dsl] {e}"))?;
         }
 
         let bvh = self.get_or_build_bvh();
@@ -344,13 +404,11 @@ impl Session {
         let ok = audit.strict_pass;
         let summary = audit.format_summary(&self.scene, &self.config);
         if !ok && strict {
-            self.restore(prev);
-            self.history.pop();
-            return EvalResult { ok: false, summary, rendered: false };
+            return Err(summary);
         }
         self.last_render = None;
         self.last_probe_summary = Some(summary.clone());
-        EvalResult { ok, summary, rendered: false }
+        Ok(EvalResult { ok, summary, rendered: false })
     }
 
     /// Evaluate a `Jolteon-Pipe` script and write PNG directly to `out_path`.
@@ -365,7 +423,7 @@ impl Session {
         let statements = merge_multiline_statements(code);
         let mut did_render = false;
         for stmt in &statements {
-            if let Err(e) = self.exec_stmt(stmt, &mut did_render) {
+            if let Err(e) = self.exec_stmt(stmt, &mut did_render, None) {
                 if strict {
                     self.restore(prev);
                     self.history.pop();
@@ -419,6 +477,14 @@ impl Session {
     where
         F: FnOnce(&Scene, &RenderConfig, &mut TemporalHistory) -> RenderOutput,
     {
+        self.try_eval_with(code, strict, |scene, cfg, history| Ok(render_fn(scene, cfg, history)))
+    }
+
+    /// Evaluate with a fallible renderer. A backend error participates in strict rollback.
+    pub fn try_eval_with<F>(&mut self, code: &str, strict: bool, render_fn: F) -> EvalResult
+    where
+        F: FnOnce(&Scene, &RenderConfig, &mut TemporalHistory) -> Result<RenderOutput, String>,
+    {
         let prev = self.snapshot();
         self.history.push(prev.clone());
         self.config.strict = strict;
@@ -426,7 +492,7 @@ impl Session {
         let statements = merge_multiline_statements(code);
         let mut did_render = false;
         for stmt in &statements {
-            if let Err(e) = self.exec_stmt(stmt, &mut did_render) {
+            if let Err(e) = self.exec_stmt(stmt, &mut did_render, None) {
                 if strict {
                     self.restore(prev);
                     self.history.pop();
@@ -435,7 +501,16 @@ impl Session {
             }
         }
 
-        let out = render_fn(&self.scene, &self.config, &mut self.temporal);
+        let out = match render_fn(&self.scene, &self.config, &mut self.temporal) {
+            Ok(out) => out,
+            Err(summary) => {
+                if strict {
+                    self.restore(prev);
+                    self.history.pop();
+                }
+                return EvalResult { ok: false, summary, rendered: false };
+            }
+        };
         let ok = out.audit.strict_pass;
         let summary = out.summary.clone();
         if !ok && strict {
@@ -522,7 +597,7 @@ impl Session {
         render_contact_sheet(&self.scene, &self.config, kind)
     }
 
-    fn exec_stmt(&mut self, stmt: &str, did_render: &mut bool) -> Result<(), String> {
+    fn exec_stmt(&mut self, stmt: &str, did_render: &mut bool, preload: Option<&std::path::Path>) -> Result<(), String> {
         let s = stmt.trim();
         if s.is_empty() || s.starts_with('#') || s.starts_with("//") { return Ok(()); }
 
@@ -539,7 +614,7 @@ impl Session {
         for term in add_terms {
             let pipes = split_top_level(term.trim(), '|');
             if pipes.is_empty() { continue; }
-            let mut active_target = self.eval_head(pipes[0].trim(), lhs_var.as_deref(), did_render)?;
+            let mut active_target = self.eval_head(pipes[0].trim(), lhs_var.as_deref(), did_render, preload)?;
             for stage in &pipes[1..] {
                 self.eval_pipe(stage.trim(), &mut active_target)?;
             }
@@ -555,7 +630,7 @@ impl Session {
         Ok(())
     }
 
-    fn eval_head(&mut self, expr: &str, lhs_var: Option<&str>, did_render: &mut bool) -> Result<PipeTarget, String> {
+    fn eval_head(&mut self, expr: &str, lhs_var: Option<&str>, did_render: &mut bool, preload: Option<&std::path::Path>) -> Result<PipeTarget, String> {
         // Existing variable name? e.g. `hero | mat(...) | place(z=0)`
         if !expr.contains('(') {
             if let Some(ids) = self.vars.get(expr).cloned() {
@@ -581,13 +656,21 @@ impl Session {
                     } else {
                         std::path::PathBuf::from(path)
                     };
+                    if let Some(first) = preload {
+                        let same = first == resolved || first.canonicalize().is_ok_and(|p| {
+                            resolved.canonicalize().is_ok_and(|q| p == q)
+                        });
+                        if same {
+                            return Err(format!("'{path}' is already in load_path; omit load_path and retry the import"));
+                        }
+                    }
                     let objs = load_scene_path(&mut self.scene, &resolved, &alias)?;
                     self.vars.insert(alias.clone(), objs.clone());
                     Ok(PipeTarget::Objects(objs))
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let _ = path;
+                    let _ = (path, preload);
                     Err("import(path) requires pre-loading via jolteon_session_load in WASM".into())
                 }
             }
@@ -821,7 +904,17 @@ impl Session {
         match (fname, target) {
             ("mat", PipeTarget::Objects(ids)) => {
                 let mname = args.str_pos(0).or_else(|| args.str_kw("name")).unwrap_or("custom");
-                let mut mat = Material::preset(mname);
+                let mut mat = if let Some(arg) = args.kw.get("from") {
+                    let ArgVal::Str(name) = arg else { return Err("mat(from=...) requires a quoted material name".into()); };
+                    let mut matches = self.scene.materials.iter().filter(|m| m.name == *name);
+                    let source = matches.next().ok_or_else(|| format!("unknown material '{name}'"))?;
+                    if matches.next().is_some() { return Err(format!("ambiguous material name '{name}'")); }
+                    let mut copy = source.clone();
+                    copy.name = mname.to_string();
+                    copy
+                } else {
+                    Material::preset(mname)
+                };
                 if let Some(c) = args.vec3_kw("base").or_else(|| args.vec3_kw("color")) { mat.pbr.base_color = c; }
                 if let Some(m) = args.f32_kw("metallic").or_else(|| args.f32_kw("metal")) { mat.pbr.base_metalness = m; }
                 if let Some(r) = args.f32_kw("rough").or_else(|| args.f32_kw("roughness")) { mat.pbr.specular_roughness = r; }
@@ -836,6 +929,28 @@ impl Session {
                 if let Some(ir) = args.f32_kw("irid") { mat.pbr.thin_film_weight = ir; }
                 if let Some(em) = args.f32_kw("emission") { mat.pbr.emission_luminance = em; }
                 if let Some(ec) = args.vec3_kw("emission_color") { mat.pbr.emission_color = ec; }
+                if let Some(arg) = args.kw.get("dispersion") {
+                    match arg {
+                        ArgVal::Num(d) if d.is_finite() && *d >= 0.0 => mat.pbr.transmission_dispersion = *d,
+                        _ => return Err("dispersion must be a finite nonnegative number".into()),
+                    }
+                }
+                if let Some(arg) = args.kw.get("shader_file") {
+                    if args.kw.contains_key("shader") { return Err("choose either shader or shader_file".into()); }
+                    let ArgVal::Str(path) = arg else { return Err("shader_file requires a quoted path".into()); };
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let path = self.base_dir.as_deref().unwrap_or(std::path::Path::new(".")).join(path);
+                        let source = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+                        mat.svm = shader::compile(&source).map_err(|e| format!("{}: {e}", path.display()))?;
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    return Err(format!("shader_file '{path}' requires a native filesystem; use inline shader source in WASM"));
+                }
+                if let Some(arg) = args.kw.get("shader") {
+                    let ArgVal::Str(source) = arg else { return Err("shader requires a quoted surface program".into()); };
+                    mat.svm = shader::compile(source)?;
+                }
                 mat.pbr.recompute_flags();
                 let mid = self.scene.add_material(mat);
                 for &oi in ids.iter() {

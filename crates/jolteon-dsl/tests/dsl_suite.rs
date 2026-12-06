@@ -50,3 +50,35 @@ fn test_dsl_pipe_session_and_cow_tx() {
     assert_eq!(&lazy_png[0..4], &[137, 80, 78, 71]);
     assert!(probe_sess.last_render.is_some());
 }
+
+#[test]
+fn shader_variant_keeps_source_material_and_texture_bindings() {
+    use jolteon_ir::Material;
+    let mut session = Session::new();
+    let mut source = Material::preset("ceramic");
+    source.name = "Paint".into();
+    source.textures.uv_transform.scale = [2.0, 3.0];
+    let original = session.scene.add_material(source);
+    let result = session.eval_probe(r#"
+        hero = sphere(0.4) | mat("paint_variant", from="Paint", shader="base=base*0.5; rough=x(uv)")
+        camera(fov=45) | frame(hero)
+    "#, false);
+    assert!(!result.summary.starts_with("ERR"), "{}", result.summary);
+    let mat_idx = session.scene.objects[session.vars["hero"][0]].material_override.unwrap();
+    let material = &session.scene.materials[mat_idx as usize];
+    assert_eq!(material.textures.uv_transform.scale, [2.0, 3.0]);
+    assert!(!material.svm.is_empty());
+    assert!(session.scene.materials[original as usize].svm.is_empty());
+}
+
+#[test]
+fn a_failed_decode_does_not_install_partial_materials_or_consume_undo() {
+    let mut session = Session::new();
+    let count = session.scene.materials.len();
+    let bytes = br#"{"asset":{"version":"2.0"},"materials":[{"name":"first"},{"extras":{"jolteon_shader":42}}]}"#;
+    let error = session.load_bytes("hinge", "gltf", bytes).unwrap_err();
+    assert!(error.contains("must be text"), "{error}");
+    assert_eq!(session.scene.materials.len(), count);
+    assert!(!session.vars.contains_key("hinge"));
+    assert!(session.undo().is_err());
+}

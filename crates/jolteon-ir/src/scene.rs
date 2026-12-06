@@ -113,6 +113,7 @@ pub struct SceneObject {
     pub is_hero: bool,
     pub is_shadow_catcher: bool,
     pub visible: bool,
+    pub casts_shadow: bool,
     /// Automatically flagged for `UCX_*` / `UBX_*` / `USP_*` collision hulls (e.g. from Hullyeah).
     pub is_collision_hull: bool,
     /// Optional LOD index parsed from `*_LOD1` / `*_LOD2` (default 0 = base mesh).
@@ -131,6 +132,7 @@ impl SceneObject {
             is_hero: true,
             is_shadow_catcher: false,
             visible: true,
+            casts_shadow: true,
             is_collision_hull: false,
             lod_level: 0,
         }
@@ -165,6 +167,8 @@ pub struct Camera {
     pub f_stop: f32,
     pub focus_distance: f32,
     pub aperture_blades: u32,
+    pub aperture_rotation: f32,
+    pub aperture_ratio: f32,
     pub z_near: f32,
     pub z_far: f32,
     pub projection: CameraProjection,
@@ -184,6 +188,8 @@ impl Default for Camera {
             f_stop: 0.0,
             focus_distance: 5.0,
             aperture_blades: 0,
+            aperture_rotation: 0.0,
+            aperture_ratio: 1.0,
             z_near: 0.05,
             z_far: 1000.0,
             projection: CameraProjection::Perspective,
@@ -192,6 +198,16 @@ impl Default for Camera {
 }
 
 impl Camera {
+    /// Radius in scene meters of the perspective camera's circular aperture.
+    pub fn aperture_radius(&self) -> f32 {
+        if matches!(self.projection, CameraProjection::Perspective)
+            && self.f_stop > 0.01 && self.focus_distance > 0.05 {
+            0.0005 * self.focal_length_mm / self.f_stop
+        } else {
+            0.0
+        }
+    }
+
     /// Compute orthonormal camera basis `(right, up, forward)` in Z-up world space.
     pub fn basis(&self) -> (Vec3, Vec3, Vec3) {
         let forward = (self.target - self.pos).normalize();
@@ -273,6 +289,11 @@ pub enum LightKind {
 /// Physical light using exact Cycles photometric normalization.
 #[derive(Clone, Debug)]
 pub struct Light {
+    /// A visible mesh supplies the radiance on rays that hit this area light.
+    pub mesh_emitter: bool,
+    /// Angular emission sampled over azimuth and squared sine of polar angle.
+    pub angular_profile: Option<(u32, f32)>,
+    pub visible_camera: bool,
     pub name: String,
     pub kind: LightKind,
     pub pos: Vec3,
@@ -283,6 +304,8 @@ pub struct Light {
     pub color: Vec3,
     /// Watts for Point/Spot/Area; W/m² irradiance for Sun.
     pub power: f32,
+    /// Cycles Light Falloff smoothing in squared scene units.
+    pub falloff_smooth: f32,
 }
 
 impl Light {
@@ -291,6 +314,10 @@ impl Light {
         let up = if dir.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
         Self {
             name: name.into(),
+            mesh_emitter: false,
+            angular_profile: None,
+            falloff_smooth: 0.0,
+            visible_camera: false,
             kind: LightKind::AreaRect { size_x: size_x.max(0.01), size_y: size_y.max(0.01), spread_rad: PI },
             pos,
             dir,
@@ -305,6 +332,10 @@ impl Light {
         let up = if dir.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
         Self {
             name: name.into(),
+            mesh_emitter: false,
+            angular_profile: None,
+            falloff_smooth: 0.0,
+            visible_camera: false,
             kind: LightKind::AreaDisk { radius: radius.max(0.005), spread_rad: PI },
             pos,
             dir,
@@ -317,6 +348,10 @@ impl Light {
     pub fn sun(name: impl Into<String>, dir_to_sun: Vec3, color: Vec3, irradiance: f32, angle_deg: f32) -> Self {
         Self {
             name: name.into(),
+            mesh_emitter: false,
+            angular_profile: None,
+            falloff_smooth: 0.0,
+            visible_camera: false,
             kind: LightKind::Sun { angular_diameter_rad: (angle_deg.max(0.05)) * PI / 180.0 },
             pos: Vec3::ZERO,
             dir: (-dir_to_sun).normalize(),
@@ -329,6 +364,10 @@ impl Light {
     pub fn point(name: impl Into<String>, pos: Vec3, color: Vec3, power: f32, radius: f32) -> Self {
         Self {
             name: name.into(),
+            mesh_emitter: false,
+            angular_profile: None,
+            falloff_smooth: 0.0,
+            visible_camera: false,
             kind: LightKind::Point { radius: radius.max(0.0) },
             pos,
             dir: Vec3::new(0.0, 0.0, -1.0),
@@ -352,6 +391,10 @@ impl Light {
         let up = if d.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
         Self {
             name: name.into(),
+            mesh_emitter: false,
+            angular_profile: None,
+            falloff_smooth: 0.0,
+            visible_camera: false,
             kind: LightKind::Spot {
                 radius: radius.max(0.0),
                 outer_angle_rad: outer_angle_rad.clamp(0.02, PI),
@@ -372,6 +415,18 @@ impl Light {
         let right = n.cross(ref_up).normalize();
         let up = right.cross(n).normalize();
         (right, up, n)
+    }
+
+    pub fn emitted_radiance(&self, direction: Vec3, textures: &[Texture2D]) -> Vec3 {
+        let Some((id, scale)) = self.angular_profile else { return self.radiance() };
+        let axis = if self.dir.z.abs() < 0.99 { Vec3::Z } else { Vec3::X };
+        let tangent = self.dir.cross(axis).normalize();
+        let azimuth = direction.dot(self.dir.cross(tangent)).atan2(direction.dot(tangent));
+        let cosine = direction.dot(self.dir).clamp(0.0, 1.0);
+        let image = &textures[id as usize];
+        let half_texel = 0.5 / image.height as f32;
+        let v = (1.0 - cosine * cosine).clamp(half_texel, 1.0 - half_texel);
+        image.sample_bilinear(azimuth / std::f32::consts::TAU, v).xyz() * scale
     }
 
     /// Physical surface radiance (W/sr/m²) for Area lights or flux proxy for importance weighting.
@@ -429,6 +484,7 @@ pub enum ToneMapper {
     AgxHighContrast,
     PbrNeutral,
     AcesFitted,
+    Filmic,
     Standard,
 }
 
@@ -440,6 +496,7 @@ impl ToneMapper {
             "agx_high_contrast" | "agx-high-contrast" | "high_contrast" => Some(Self::AgxHighContrast),
             "pbr_neutral" | "pbr-neutral" | "neutral" | "khronos" => Some(Self::PbrNeutral),
             "aces" | "aces_fitted" => Some(Self::AcesFitted),
+            "filmic" => Some(Self::Filmic),
             "standard" | "srgb" | "none" => Some(Self::Standard),
             _ => None,
         }
@@ -533,6 +590,22 @@ impl Default for RenderConfig {
     }
 }
 
+/// Authored Cycles path limits and per-sample mean RGB clamps. Zero disables a clamp.
+#[derive(Clone, Copy, Debug)]
+pub struct CyclesSampling {
+    pub max_bounces: u32,
+    pub direct_clamp: f32,
+    pub indirect_clamp: f32,
+}
+
+impl CyclesSampling {
+    pub fn clamp(self, c: Vec3, bounce: u32) -> Vec3 {
+        let limit = if bounce == 0 { self.direct_clamp } else { self.indirect_clamp };
+        let mean = (c.x.abs() + c.y.abs() + c.z.abs()) / 3.0;
+        if limit > 0.0 && mean > limit { c * (limit / mean) } else { c }
+    }
+}
+
 /// Complete Scene IR shared across CPU, WASM, DSL, MCP, and future GPU crate.
 /// Heavy payloads (`meshes` via `Arc<Mesh>`, `textures` via `Arc<Vec<u8>>` inside `Texture2D`)
 /// make `Scene::clone()` genuinely O(1) CoW for transactional `Session::snapshot()`.
@@ -546,6 +619,9 @@ pub struct Scene {
     pub camera: Camera,
     /// True if `camera` was explicitly imported from a loaded `.glb`/`.gltf`/`.blend` scene.
     pub camera_from_asset: bool,
+    pub view_transform: Option<ToneMapper>,
+    pub exposure_ev: Option<f32>,
+    pub cycles_sampling: Option<CyclesSampling>,
     pub env: EnvConfig,
     /// Non-fatal diagnostics (e.g. `.blend` unsupported nodes, loader warnings).
     pub warnings: Vec<String>,
@@ -563,6 +639,9 @@ impl Default for Scene {
             lights: Vec::new(),
             camera: Camera::default(),
             camera_from_asset: false,
+            view_transform: None,
+            exposure_ev: None,
+            cycles_sampling: None,
             env: EnvConfig::default(),
             warnings: Vec::new(),
             preflight_errors: Vec::new(),

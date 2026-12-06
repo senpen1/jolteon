@@ -1,16 +1,14 @@
-//! `jolteon-gpu` — Tier 2 Opt-In Native Apple Metal Compute Backend (0 external Rust crates).
-//!
-//! Shares Apple Silicon Unified Memory (`MTLResourceStorageModeShared`) with `jolteon-bvh`'s
-//! exact `#[repr(C)]` `Bvh4Node` (128 B) & `Tri4SoA` (160 B) memory layouts, flat RGBA8 texture
-//! heaps (unlimited PBR maps), and `jolteon-cpu`'s post-FX (Welford À-Trous denoiser, AgX /
-//! PBR Neutral / ACES, Dual Kawase bloom, CAS sharpening, EXR+Cryptomatte, 9-invariant `--strict`).
+//! Optional native GPU renderer. Metal and Vulkan share scene packing, shader
+//! arithmetic, render passes, neural weights and the CPU image-quality audit.
 
 #[cfg(target_os = "macos")]
 mod metal_ffi;
+#[cfg(any(target_os = "macos", test))]
+mod shader_preamble;
 pub mod upload;
 
 #[inline]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn halton(mut idx: u32, base: u32) -> f32 {
     let mut f = 1.0f32;
     let mut r = 0.0f32;
@@ -23,24 +21,38 @@ fn halton(mut idx: u32, base: u32) -> f32 {
     r
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod vulkan;
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod imp {
     use super::halton;
+    #[cfg(target_os = "macos")]
     use crate::metal_ffi::{
-        MetalAccelerationStructure, MetalArg, MetalBuffer, MetalCommandQueue, MetalComputePipeline,
-        MetalDevice, MetalLibrary,
+        MetalAccelerationStructure as AccelerationStructure, MetalArg as Arg, MetalBuffer as Buffer,
+        MetalCommandQueue as CommandQueue, MetalComputePipeline as ComputePipeline,
+        MetalDevice as Device, MetalLibrary as Library,
     };
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    use crate::vulkan::{AccelerationStructure, Arg, Buffer, CommandQueue, ComputePipeline, Device, Library};
+    #[cfg(target_os = "macos")]
+    use crate::upload::{pack_scene_metadata_only, pack_textures_into, plan_texture_heap};
+    #[cfg(not(target_os = "macos"))]
+    use crate::upload::{pack_scene_non_geometry_only, PackedNonGeometryArrays};
     use crate::upload::{
-        build_frame_params, pack_scene_for_gpu, GpuFrameParams, GpuNeuralParams, GpuPixelOut,
-        GpuPostParams,
+        build_frame_params, pack_unique_meshes_into, plan_instanced_scene, GpuFrameParams,
+        GpuNeuralParams, GpuPixelOut, GpuPostParams, GpuVertex,
     };
     use jolteon_bvh::SceneBvh;
     use jolteon_cpu::env::BakedEnv;
     use jolteon_cpu::postfx::RenderBuffers;
+    use jolteon_cpu::sampler::parallel_for_chunks;
     use jolteon_cpu::{oracle, postfx, realtime, RenderOutput};
     use jolteon_ir::{Camera, DenoiseMode, RenderConfig, RenderEngineKind, Scene, ToneMapper, Vec3};
+    use std::cell::OnceCell;
     use std::time::Instant;
 
+    #[cfg(target_os = "macos")]
     const MSL_SOURCE: &str = include_str!("shaders.metal");
     const METAL_SR_WEIGHTS: &[u8] = include_bytes!("../weights/metal_sr_kpcn.bin");
     const METAL_RR_WEIGHTS: &[u8] = include_bytes!("../weights/metal_rr_kpcn.bin");
@@ -94,26 +106,30 @@ mod imp {
         out
     }
 
-    /// Initialized Apple Metal 3 compute device + HW-BVH, `MetalSR` v6 (552 B), and `MetalRR` v7 (7,080 B 5-bank KPCN + SHaRC) pipelines.
+    /// Native compute device with ray queries, `MetalSR` v6 (552 B), and `MetalRR` v7 (7,080 B 5-bank KPCN + SHaRC) pipelines.
+    /// Compute pipelines are compiled lazily on first use so cold single-mode renders skip unused kernels.
     pub struct GpuContext {
-        device: MetalDevice,
-        queue: MetalCommandQueue,
-        _lib: MetalLibrary,
-        pso_realtime: MetalComputePipeline,
-        pso_pathtrace: MetalComputePipeline,
-        pso_tonemap_cas: MetalComputePipeline,
-        pso_sr_analysis: MetalComputePipeline,
-        pso_sr_resolve: MetalComputePipeline,
-        pso_copy_prev_nd: MetalComputePipeline,
-        pso_tonemap_cas_sr: MetalComputePipeline,
-        pso_rr_sharc_pre: MetalComputePipeline,
-        pso_rr_kpcn_diffuse: MetalComputePipeline,
-        pso_rr_spec_filter: MetalComputePipeline,
-        pso_rr_remod: MetalComputePipeline,
-        sr_weights: MetalBuffer,
-        rr_weights: MetalBuffer,
+        device: Device,
+        queue: CommandQueue,
+        lib: Library,
+        pso_realtime: OnceCell<ComputePipeline>,
+        pso_pathtrace: OnceCell<ComputePipeline>,
+        pso_tonemap_cas: OnceCell<ComputePipeline>,
+        pso_sr_analysis: OnceCell<ComputePipeline>,
+        pso_sr_resolve: OnceCell<ComputePipeline>,
+        pso_copy_prev_nd: OnceCell<ComputePipeline>,
+        pso_tonemap_cas_sr: OnceCell<ComputePipeline>,
+        pso_rr_sharc_pre: OnceCell<ComputePipeline>,
+        pso_rr_kpcn_diffuse: OnceCell<ComputePipeline>,
+        pso_rr_spec_filter: OnceCell<ComputePipeline>,
+        pso_rr_remod: OnceCell<ComputePipeline>,
+        sr_weights: Buffer,
+        rr_weights: Buffer,
+        filmic_lut: Buffer,
         device_name: String,
     }
+
+    pub const BACKEND_NAME: &str = if cfg!(target_os = "macos") { "metal" } else { "vulkan" };
 
     impl GpuContext {
         pub fn new() -> Result<Self, String> {
@@ -162,92 +178,275 @@ mod imp {
                     ));
                 }
             };
-            let device = MetalDevice::system_default()?;
-            if !device.supports_raytracing() {
-                return Err(format!("Metal device '{}' does not support Metal 3 hardware ray tracing", device.name()));
-            }
+            let device = Device::system_default()?;
             let device_name = device.name();
             let queue = device.new_command_queue()?;
-            let lib = device.new_library_with_source(MSL_SOURCE)?;
-            let pso_realtime = device.new_compute_pipeline(&lib, "kernel_realtime")?;
-            let pso_pathtrace = device.new_compute_pipeline(&lib, "kernel_pathtrace")?;
-            let pso_tonemap_cas = device.new_compute_pipeline(&lib, "kernel_tonemap_cas")?;
-            let pso_sr_analysis = device.new_compute_pipeline(&lib, "kernel_sr_analysis")?;
-            let pso_sr_resolve = device.new_compute_pipeline(&lib, "kernel_sr_resolve")?;
-            let pso_copy_prev_nd = device.new_compute_pipeline(&lib, "kernel_copy_prev_nd")?;
-            let pso_tonemap_cas_sr = device.new_compute_pipeline(&lib, "kernel_tonemap_cas_sr")?;
-            let pso_rr_sharc_pre = device.new_compute_pipeline(&lib, "kernel_rr_sharc_pre")?;
-            let pso_rr_kpcn_diffuse = device.new_compute_pipeline(&lib, "kernel_rr_kpcn_diffuse")?;
-            let pso_rr_spec_filter = device.new_compute_pipeline(&lib, "kernel_rr_spec_filter")?;
-            let pso_rr_remod = device.new_compute_pipeline(&lib, "kernel_rr_remod")?;
+            #[cfg(target_os = "macos")]
+            let lib = {
+                if !device.supports_raytracing() {
+                    return Err(format!("Metal device '{}' does not support Metal 3 hardware ray tracing", device.name()));
+                }
+                let source = crate::shader_preamble::generate() + MSL_SOURCE;
+                device.new_library_with_source(&source)?
+            };
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let lib = Library;
             let sr_weights = device.new_buffer_from_slice(sr_bytes)?;
             let rr_weights = device.new_buffer_from_slice(rr_bytes)?;
+            let filmic_lut = device.new_buffer_from_slice(&postfx::FILMIC_LUT.map(u32::from))?;
             Ok(Self {
                 device,
                 queue,
-                _lib: lib,
-                pso_realtime,
-                pso_pathtrace,
-                pso_tonemap_cas,
-                pso_sr_analysis,
-                pso_sr_resolve,
-                pso_copy_prev_nd,
-                pso_tonemap_cas_sr,
-                pso_rr_sharc_pre,
-                pso_rr_kpcn_diffuse,
-                pso_rr_spec_filter,
-                pso_rr_remod,
+                lib,
+                pso_realtime: OnceCell::new(),
+                pso_pathtrace: OnceCell::new(),
+                pso_tonemap_cas: OnceCell::new(),
+                pso_sr_analysis: OnceCell::new(),
+                pso_sr_resolve: OnceCell::new(),
+                pso_copy_prev_nd: OnceCell::new(),
+                pso_tonemap_cas_sr: OnceCell::new(),
+                pso_rr_sharc_pre: OnceCell::new(),
+                pso_rr_kpcn_diffuse: OnceCell::new(),
+                pso_rr_spec_filter: OnceCell::new(),
+                pso_rr_remod: OnceCell::new(),
                 sr_weights,
                 rr_weights,
+                filmic_lut,
                 device_name,
             })
         }
+
+        fn pso_for<'a>(
+            &'a self,
+            slot: &'a OnceCell<ComputePipeline>,
+            name: &'static str,
+        ) -> Result<&'a ComputePipeline, String> {
+            if let Some(p) = slot.get() {
+                return Ok(p);
+            }
+            let built = self.device.new_compute_pipeline(&self.lib, name)?;
+            Ok(slot.get_or_init(|| built))
+        }
+
+        fn pso_realtime(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_realtime, "kernel_realtime") }
+        fn pso_pathtrace(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_pathtrace, "kernel_pathtrace") }
+        fn pso_tonemap_cas(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_tonemap_cas, "kernel_tonemap_cas") }
+        fn pso_sr_analysis(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_sr_analysis, "kernel_sr_analysis") }
+        fn pso_sr_resolve(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_sr_resolve, "kernel_sr_resolve") }
+        fn pso_copy_prev_nd(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_copy_prev_nd, "kernel_copy_prev_nd") }
+        fn pso_tonemap_cas_sr(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_tonemap_cas_sr, "kernel_tonemap_cas_sr") }
+        fn pso_rr_sharc_pre(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_rr_sharc_pre, "kernel_rr_sharc_pre") }
+        fn pso_rr_kpcn_diffuse(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_rr_kpcn_diffuse, "kernel_rr_kpcn_diffuse") }
+        fn pso_rr_spec_filter(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_rr_spec_filter, "kernel_rr_spec_filter") }
+        fn pso_rr_remod(&self) -> Result<&ComputePipeline, String> { self.pso_for(&self.pso_rr_remod, "kernel_rr_remod") }
 
         pub fn device_name(&self) -> &str {
             &self.device_name
         }
     }
 
-    /// Scene geometry (Metal 3 Hardware `MTLPrimitiveAccelerationStructure`), materials, flat RGBA8
-    /// texture heap, lights, and IBL resident in Apple Silicon Unified Memory.
+    /// Scene geometry (2-level BLAS/TLAS + compact indexed vertices/instances), materials,
+    /// mipmapped RGBA8 textures, power-CDF lights, and environment buffers.
     /// Reused across turntable / interactive camera frames with 0 ms re-upload.
     pub struct GpuUploadedScene {
-        pub accel: MetalAccelerationStructure,
-        pub tri_shades: MetalBuffer,
-        pub materials: MetalBuffer,
-        pub tex_descs: MetalBuffer,
-        pub tex_pixels: MetalBuffer,
-        pub lights: MetalBuffer,
-        pub env_header: MetalBuffer,
-        pub env_pixels: MetalBuffer,
-        pub env_row_cdf: MetalBuffer,
-        pub env_cond_cdf: MetalBuffer,
+        pub accel: AccelerationStructure,
+        pub verts: Buffer,
+        pub tri_indices: Buffer,
+        pub tri_mats: Buffer,
+        pub instances: Buffer,
+        pub materials: Buffer,
+        pub shader_ops: Buffer,
+        pub tex_descs: Buffer,
+        pub tex_pixels: Buffer,
+        pub lights: Buffer,
+        pub env_header: Buffer,
+        pub env_pixels: Buffer,
+        pub env_row_cdf: Buffer,
+        pub env_cond_cdf: Buffer,
         pub root_node: u32,
         pub num_lights: u32,
         pub has_transmissive: bool,
         pub has_alpha_mask: bool,
+        pub has_area_lights: bool,
     }
 
     impl GpuUploadedScene {
+        /// Upload geometry via 2-level BLAS/TLAS instancing and compact indexed vertex attributes
+        /// directly from `Scene` without building a CPU `SceneBvh`.
+        pub fn upload_scene(
+            ctx: &GpuContext,
+            scene: &Scene,
+            env: &BakedEnv,
+            include_hulls: bool,
+            lod_level: u8,
+        ) -> Result<Self, String> {
+            let plan = plan_instanced_scene(scene, include_hulls, lod_level);
+            if plan.total_tris == 0 || plan.total_verts == 0 || plan.tlas_instances.is_empty() {
+                return Err("GPU HW-BVH: empty scene geometry".into());
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                // Zero-copy Apple Silicon Unified Memory path: pack unique local-space vertices
+                // and indices directly into shared MTLBuffers and build unique BLASes + 1 TLAS
+                // while overlapping zero-copy texture + material/light/env upload on CPU.
+                let mut verts = ctx
+                    .device
+                    .new_buffer_empty(plan.total_verts * std::mem::size_of::<GpuVertex>())?;
+                let mut tri_indices = ctx
+                    .device
+                    .new_buffer_empty(plan.total_tris * 3 * std::mem::size_of::<u32>())?;
+                let mut tri_mats = ctx
+                    .device
+                    .new_buffer_empty(plan.total_tris * std::mem::size_of::<u32>())?;
+                pack_unique_meshes_into(
+                    scene,
+                    &plan,
+                    verts.as_mut_slice::<GpuVertex>(plan.total_verts),
+                    tri_indices.as_mut_slice::<u32>(plan.total_tris * 3),
+                    tri_mats.as_mut_slice::<u32>(plan.total_tris),
+                );
+                let (accel, rest) = ctx.device.build_instanced_acceleration_structure_with_overlap(
+                    &ctx.queue,
+                    &verts,
+                    &tri_indices,
+                    &plan.meshes,
+                    &plan.tlas_instances,
+                    || {
+                        let instances = ctx.device.new_buffer_from_slice(&plan.gpu_instances)?;
+                        let tex_plan = plan_texture_heap(scene);
+                        let mut tex_pixels = ctx.device.new_buffer_empty(tex_plan.total_bytes)?;
+                        pack_textures_into(
+                            scene,
+                            &tex_plan,
+                            tex_pixels.as_mut_slice::<u8>(tex_plan.total_bytes),
+                        );
+                        let tex_descs = ctx.device.new_buffer_from_slice(&tex_plan.descs)?;
+                        let meta = pack_scene_metadata_only(
+                            scene,
+                            env,
+                            plan.has_transmissive,
+                            plan.has_alpha_mask,
+                        );
+                        let materials = ctx.device.new_buffer_from_slice(&meta.materials)?;
+                        let shader_ops = ctx.device.new_buffer_from_slice(&meta.shader_ops)?;
+                        let lights = ctx.device.new_buffer_from_slice(&meta.lights)?;
+                        let env_header = ctx.device.new_buffer_from_slice(&[meta.env_header])?;
+                        let env_pixels = ctx.device.new_buffer_from_slice(&meta.env_pixels)?;
+                        let env_row_cdf = ctx.device.new_buffer_from_slice(&meta.env_row_cdf)?;
+                        let env_cond_cdf = ctx.device.new_buffer_from_slice(&meta.env_cond_cdf)?;
+                        Ok((
+                            instances,
+                            materials,
+                            shader_ops,
+                            tex_descs,
+                            tex_pixels,
+                            lights,
+                            env_header,
+                            env_pixels,
+                            env_row_cdf,
+                            env_cond_cdf,
+                            meta.has_transmissive,
+                            meta.has_alpha_mask,
+                            meta.has_area_lights,
+                        ))
+                    },
+                )?;
+                let (
+                    instances,
+                    materials,
+                    shader_ops,
+                    tex_descs,
+                    tex_pixels,
+                    lights,
+                    env_header,
+                    env_pixels,
+                    env_row_cdf,
+                    env_cond_cdf,
+                    has_transmissive,
+                    has_alpha_mask,
+                    has_area_lights,
+                ) = rest;
+                Ok(Self {
+                    accel,
+                    verts,
+                    tri_indices,
+                    tri_mats,
+                    instances,
+                    materials,
+                    shader_ops,
+                    tex_descs,
+                    tex_pixels,
+                    lights,
+                    env_header,
+                    env_pixels,
+                    env_row_cdf,
+                    env_cond_cdf,
+                    root_node: 0,
+                    num_lights: scene.lights.len() as u32,
+                    has_transmissive,
+                    has_alpha_mask,
+                    has_area_lights,
+                })
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut v_vec = vec![GpuVertex::default(); plan.total_verts];
+                let mut i_vec = vec![0u32; plan.total_tris * 3];
+                let mut m_vec = vec![0u32; plan.total_tris];
+                pack_unique_meshes_into(scene, &plan, &mut v_vec, &mut i_vec, &mut m_vec);
+                let accel = ctx.device.build_instanced_acceleration_structure(
+                    &ctx.queue,
+                    &v_vec,
+                    &i_vec,
+                    &plan.meshes,
+                    &plan.tlas_instances,
+                )?;
+                let verts = ctx.device.new_buffer_from_slice(&v_vec)?;
+                let tri_indices = ctx.device.new_buffer_from_slice(&i_vec)?;
+                let tri_mats = ctx.device.new_buffer_from_slice(&m_vec)?;
+                let instances = ctx.device.new_buffer_from_slice(&plan.gpu_instances)?;
+                let packed = pack_scene_non_geometry_only(
+                    scene,
+                    env,
+                    plan.has_transmissive,
+                    plan.has_alpha_mask,
+                );
+                Self::upload_non_geometry(
+                    ctx,
+                    scene,
+                    accel,
+                    verts,
+                    tri_indices,
+                    tri_mats,
+                    instances,
+                    packed,
+                )
+            }
+        }
+
         pub fn upload(
             ctx: &GpuContext,
             scene: &Scene,
-            bvh: &SceneBvh,
+            _bvh: &SceneBvh,
             env: &BakedEnv,
         ) -> Result<Self, String> {
-            let packed = pack_scene_for_gpu(scene, bvh, env);
-            // Flatten world-space triangle vertices [p0, p1, p2] in exact `tri_idx` order for HW-BVH
-            let mut verts_xyz: Vec<[f32; 3]> = Vec::with_capacity(bvh.tris.len() * 3);
-            for tri in &bvh.tris {
-                let (p0, p1, p2) = tri.positions(scene);
-                verts_xyz.push([p0.x, p0.y, p0.z]);
-                verts_xyz.push([p1.x, p1.y, p1.z]);
-                verts_xyz.push([p2.x, p2.y, p2.z]);
-            }
-            let accel = ctx
-                .device
-                .build_triangle_acceleration_structure(&ctx.queue, &verts_xyz, bvh.tris.len())?;
-            let tri_shades = ctx.device.new_buffer_from_slice(&packed.tri_shades)?;
+            Self::upload_scene(ctx, scene, env, false, 0)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        #[allow(clippy::too_many_arguments)]
+        fn upload_non_geometry(
+            ctx: &GpuContext,
+            scene: &Scene,
+            accel: AccelerationStructure,
+            verts: Buffer,
+            tri_indices: Buffer,
+            tri_mats: Buffer,
+            instances: Buffer,
+            packed: PackedNonGeometryArrays,
+        ) -> Result<Self, String> {
             let materials = ctx.device.new_buffer_from_slice(&packed.materials)?;
             let tex_descs = ctx.device.new_buffer_from_slice(&packed.tex_descs)?;
             let tex_pixels = ctx.device.new_buffer_from_slice(&packed.tex_pixels)?;
@@ -258,8 +457,12 @@ mod imp {
             let env_cond_cdf = ctx.device.new_buffer_from_slice(&packed.env_cond_cdf)?;
             Ok(Self {
                 accel,
-                tri_shades,
+                verts,
+                tri_indices,
+                tri_mats,
+                instances,
                 materials,
+                shader_ops: ctx.device.new_buffer_from_slice(&packed.shader_ops)?,
                 tex_descs,
                 tex_pixels,
                 lights,
@@ -267,30 +470,31 @@ mod imp {
                 env_pixels,
                 env_row_cdf,
                 env_cond_cdf,
-                root_node: bvh.root,
+                root_node: 0,
                 num_lights: scene.lights.len() as u32,
                 has_transmissive: packed.has_transmissive,
                 has_alpha_mask: packed.has_alpha_mask,
+                has_area_lights: packed.has_area_lights,
             })
         }
     }
 
     /// Reusable per-resolution Unified Memory ping-pong buffers for zero-alloc GPU real-time + `MetalSR` v6 frames.
     pub struct GpuRealtimeSession {
-        out_buf: MetalBuffer,
-        history_buf: MetalBuffer,
-        mv_buf: MetalBuffer,
-        prev_nd_buf: MetalBuffer,
-        sr_ctrl0: MetalBuffer,
-        sr_ctrl1: MetalBuffer,
-        sr_ycc_m1: MetalBuffer,
-        sr_ycc_sig: MetalBuffer,
-        sr_hist_a: MetalBuffer,
-        sr_hist_b: MetalBuffer,
-        fp_buf: MetalBuffer,
-        np_buf: MetalBuffer,
-        pp_buf: MetalBuffer,
-        rgba8_buf: MetalBuffer,
+        out_buf: Buffer,
+        history_buf: Buffer,
+        mv_buf: Buffer,
+        prev_nd_buf: Buffer,
+        sr_ctrl0: Buffer,
+        sr_ctrl1: Buffer,
+        sr_ycc_m1: Buffer,
+        sr_ycc_sig: Buffer,
+        sr_hist_a: Buffer,
+        sr_hist_b: Buffer,
+        fp_buf: Buffer,
+        np_buf: Buffer,
+        pp_buf: Buffer,
+        rgba8_buf: Buffer,
         render_w: u32,
         render_h: u32,
         out_w: u32,
@@ -300,15 +504,30 @@ mod imp {
         prev_cam: Option<Camera>,
     }
 
+    fn pixel_count(width: u32, height: u32) -> Result<usize, String> {
+        let count = width.checked_mul(height).filter(|&n| n > 0)
+            .ok_or("GPU image dimensions must fit a nonempty 32-bit pixel grid")? as usize;
+        if count > isize::MAX as usize / std::mem::size_of::<GpuPixelOut>() {
+            return Err("GPU image buffers exceed the address space".into());
+        }
+        Ok(count)
+    }
+
+    fn scaled_extent(full: u32, scale: f32) -> u32 {
+        if scale >= 1.0 { return full; }
+        let rounded = (full as f32 * scale).round() as u32;
+        (rounded.saturating_add(1) & !1).max(32).min(full)
+    }
+
     impl GpuRealtimeSession {
         pub fn new(ctx: &GpuContext, render_w: u32, render_h: u32, _num_lights: usize) -> Result<Self, String> {
             Self::new_with_out(ctx, render_w, render_h, render_w, render_h)
         }
 
         fn new_with_out(ctx: &GpuContext, render_w: u32, render_h: u32, out_w: u32, out_h: u32) -> Result<Self, String> {
-            let n = (render_w * render_h) as usize;
-            let n_out = (out_w * out_h) as usize;
-            let out_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<GpuPixelOut>())?;
+            let n = pixel_count(render_w, render_h)?;
+            let n_out = pixel_count(out_w, out_h)?;
+            let out_buf = ctx.device.new_readback_buffer(n * std::mem::size_of::<GpuPixelOut>())?;
             let history_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<[f32; 4]>())?;
             let mv_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<[f32; 2]>())?;
             let prev_nd_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<[f32; 4]>())?;
@@ -321,7 +540,7 @@ mod imp {
             let fp_buf = ctx.device.new_buffer_empty(std::mem::size_of::<GpuFrameParams>())?;
             let np_buf = ctx.device.new_buffer_empty(std::mem::size_of::<GpuNeuralParams>())?;
             let pp_buf = ctx.device.new_buffer_empty(std::mem::size_of::<GpuPostParams>())?;
-            let rgba8_buf = ctx.device.new_buffer_empty(n_out * 4)?;
+            let rgba8_buf = ctx.device.new_readback_buffer(n_out * 4)?;
             Ok(Self {
                 out_buf,
                 history_buf,
@@ -364,43 +583,93 @@ mod imp {
             ToneMapper::PbrNeutral => 3.0,
             ToneMapper::AcesFitted => 4.0,
             ToneMapper::Standard => 5.0,
+            ToneMapper::Filmic => 6.0,
         }
     }
 
     fn unpack_gpu_pixels(raw: &[GpuPixelOut], buf: &mut RenderBuffers, width: u32, height: u32, num_lights: usize) {
-        let n = (width * height) as usize;
+        let w = width as usize;
+        let h = height as usize;
+        let n = w * h;
         if buf.width != width || buf.height != height || buf.beauty.len() != n {
             *buf = RenderBuffers::new(width, height, num_lights);
         }
+
+        let beauty_ptr = buf.beauty.as_mut_ptr() as usize;
+        let alpha_ptr = buf.alpha.as_mut_ptr() as usize;
+        let albedo_ptr = buf.albedo.as_mut_ptr() as usize;
+        let rough_ptr = buf.roughness.as_mut_ptr() as usize;
+        let normal_ptr = buf.normal.as_mut_ptr() as usize;
+        let depth_ptr = buf.depth.as_mut_ptr() as usize;
+        let var_ptr = buf.variance.as_mut_ptr() as usize;
+        let oid_ptr = buf.obj_id.as_mut_ptr() as usize;
+        let bypass_ptr = buf.bypass_denoise.as_mut_ptr() as usize;
+
+        let mut row_stats: Vec<(u64, u64, usize, Vec<f32>)> =
+            (0..h).map(|_| (0, 0, 0, Vec::new())).collect();
+        let stats_ptr = row_stats.as_mut_ptr() as usize;
+
+        parallel_for_chunks(h, |y| {
+            let row_off = y * w;
+            let mut sh_hits = 0u64;
+            let mut sh_tests = 0u64;
+            let mut conv_cnt = 0usize;
+            let mut vars = Vec::with_capacity(w / 4 + 1);
+
+            // SAFETY: Each row `y` accesses disjoint pixel ranges `[y*w .. (y+1)*w)` and `row_stats[y]`.
+            unsafe {
+                let beauty = std::slice::from_raw_parts_mut((beauty_ptr as *mut Vec3).add(row_off), w);
+                let alpha = std::slice::from_raw_parts_mut((alpha_ptr as *mut f32).add(row_off), w);
+                let albedo = std::slice::from_raw_parts_mut((albedo_ptr as *mut Vec3).add(row_off), w);
+                let rough = std::slice::from_raw_parts_mut((rough_ptr as *mut f32).add(row_off), w);
+                let normal = std::slice::from_raw_parts_mut((normal_ptr as *mut Vec3).add(row_off), w);
+                let depth = std::slice::from_raw_parts_mut((depth_ptr as *mut f32).add(row_off), w);
+                let variance = std::slice::from_raw_parts_mut((var_ptr as *mut f32).add(row_off), w);
+                let obj_id = std::slice::from_raw_parts_mut((oid_ptr as *mut u32).add(row_off), w);
+                let bypass = std::slice::from_raw_parts_mut((bypass_ptr as *mut bool).add(row_off), w);
+
+                for x in 0..w {
+                    let i = row_off + x;
+                    let p = &raw[i];
+                    beauty[x] = Vec3::new(p.beauty_alpha[0], p.beauty_alpha[1], p.beauty_alpha[2]);
+                    alpha[x] = p.beauty_alpha[3];
+                    albedo[x] = Vec3::new(p.albedo_rough[0], p.albedo_rough[1], p.albedo_rough[2]);
+                    rough[x] = p.albedo_rough[3];
+                    normal[x] = Vec3::new(p.normal_depth[0], p.normal_depth[1], p.normal_depth[2]);
+                    let d = if p.normal_depth[3] >= 1e20 { f32::INFINITY } else { p.normal_depth[3] };
+                    depth[x] = d;
+                    variance[x] = p.meta[0];
+                    obj_id[x] = p.meta[1].to_bits();
+                    bypass[x] = p.meta[2].to_bits() != 0;
+
+                    if d.is_finite() {
+                        sh_tests += 1;
+                        if p.meta[3] > 0.25 {
+                            sh_hits += 1;
+                        }
+                    }
+                    if i & 3 == 0 {
+                        let sd = p.meta[0].max(0.0).sqrt();
+                        vars.push(sd);
+                        if sd < 0.03 {
+                            conv_cnt += 1;
+                        }
+                    }
+                }
+                *(stats_ptr as *mut (u64, u64, usize, Vec<f32>)).add(y) =
+                    (sh_hits, sh_tests, conv_cnt, vars);
+            }
+        });
+
         let mut sh_hits = 0u64;
         let mut sh_tests = 0u64;
-        let mut vars = Vec::with_capacity(n / 4 + 1);
         let mut conv_cnt = 0usize;
-
-        for (i, p) in raw.iter().take(n).enumerate() {
-            buf.beauty[i] = Vec3::new(p.beauty_alpha[0], p.beauty_alpha[1], p.beauty_alpha[2]);
-            buf.alpha[i] = p.beauty_alpha[3];
-            buf.albedo[i] = Vec3::new(p.albedo_rough[0], p.albedo_rough[1], p.albedo_rough[2]);
-            buf.roughness[i] = p.albedo_rough[3];
-            buf.normal[i] = Vec3::new(p.normal_depth[0], p.normal_depth[1], p.normal_depth[2]);
-            buf.depth[i] = if p.normal_depth[3] >= 1e20 { f32::INFINITY } else { p.normal_depth[3] };
-            buf.variance[i] = p.meta[0];
-            buf.obj_id[i] = p.meta[1].to_bits();
-            buf.bypass_denoise[i] = p.meta[2].to_bits() != 0;
-
-            if buf.depth[i].is_finite() {
-                sh_tests += 1;
-                if p.meta[3] > 0.25 {
-                    sh_hits += 1;
-                }
-            }
-            if i & 3 == 0 {
-                let sd = p.meta[0].max(0.0).sqrt();
-                vars.push(sd);
-                if sd < 0.03 {
-                    conv_cnt += 1;
-                }
-            }
+        let mut vars = Vec::with_capacity(n / 4 + 1);
+        for (h_cnt, t_cnt, c_cnt, rv) in row_stats {
+            sh_hits += h_cnt;
+            sh_tests += t_cnt;
+            conv_cnt += c_cnt;
+            vars.extend_from_slice(&rv);
         }
         buf.shadow_hits = sh_hits;
         buf.shadow_tests = sh_tests;
@@ -417,25 +686,31 @@ mod imp {
             && (a.fov_y_deg - b.fov_y_deg).abs() < 1e-4
     }
 
-    /// Top-level GPU render entry point (Path Tracing, Fast, and Real-Time modes on Apple Metal).
+    /// Render a path-traced, fast, or realtime frame on the selected native GPU.
     pub fn render_scene_gpu(
         ctx: &GpuContext,
         scene: &Scene,
         cfg: &RenderConfig,
     ) -> Result<RenderOutput, String> {
+        let pixel_count = pixel_count(cfg.width, cfg.height)?;
         let t0 = Instant::now();
-        let bvh = SceneBvh::build(scene, cfg.include_collision_hulls, cfg.lod_level);
         let baked_env = BakedEnv::build(&scene.env);
-        let gpu_scene = GpuUploadedScene::upload(ctx, scene, &bvh, &baked_env)?;
+        let gpu_scene = GpuUploadedScene::upload_scene(
+            ctx,
+            scene,
+            &baked_env,
+            cfg.include_collision_hulls,
+            cfg.lod_level,
+        )?;
 
         let mut gpu_rr_applied = false;
         let mut gpu_sr_applied = false;
         let mut buffers = match cfg.engine {
             RenderEngineKind::Path => {
-                let n = (cfg.width * cfg.height) as usize;
+                let n = pixel_count;
                 let w = cfg.width as usize;
                 let h = cfg.height as usize;
-                let out_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<GpuPixelOut>())?;
+                let out_buf = ctx.device.new_readback_buffer(n * std::mem::size_of::<GpuPixelOut>())?;
                 let rr_diff_a = ctx.device.new_buffer_empty(n * 8)?;
                 let rr_diff_b = ctx.device.new_buffer_empty(n * 8)?;
                 let rr_spec_a = ctx.device.new_buffer_empty(n * 8)?;
@@ -447,39 +722,48 @@ mod imp {
                 let mut sharc_buf = ctx.device.new_buffer_empty(SHARC_SLOTS * 8)?;
                 sharc_buf.as_mut_slice::<u64>(SHARC_SLOTS).fill(0);
 
-                let fp = build_frame_params(
+                let mut fp = build_frame_params(
                     &scene.camera,
                     cfg,
                     gpu_scene.root_node,
                     gpu_scene.num_lights,
                     gpu_scene.has_transmissive,
                     gpu_scene.has_alpha_mask,
+                    gpu_scene.has_area_lights,
                     0,
                     (0.0, 0.0),
                     None,
                     0.0,
                     true,
                 );
+                if let Some(s) = scene.cycles_sampling {
+                    fp.dims_spp_bounces[3] = s.max_bounces;
+                    fp.path_clamp = [s.direct_clamp, s.indirect_clamp, 1.0, fp.path_clamp[3]];
+                }
                 let fp_buf = ctx.device.new_buffer_from_slice(&[fp])?;
-                let pt_args: [MetalArg<'_>; 18] = [
-                    MetalArg::Accel(&gpu_scene.accel),
-                    MetalArg::Buffer(&gpu_scene.tri_shades),
-                    MetalArg::Buffer(&gpu_scene.materials),
-                    MetalArg::Buffer(&gpu_scene.tex_descs),
-                    MetalArg::Buffer(&gpu_scene.tex_pixels),
-                    MetalArg::Buffer(&gpu_scene.lights),
-                    MetalArg::Buffer(&gpu_scene.env_header),
-                    MetalArg::Buffer(&gpu_scene.env_pixels),
-                    MetalArg::Buffer(&gpu_scene.env_row_cdf),
-                    MetalArg::Buffer(&gpu_scene.env_cond_cdf),
-                    MetalArg::Buffer(&fp_buf),
-                    MetalArg::Buffer(&out_buf),
-                    MetalArg::Buffer(&rr_diff_a),
-                    MetalArg::Buffer(&rr_spec_a),
-                    MetalArg::Buffer(&rr_diff_alb),
-                    MetalArg::Buffer(&rr_spec_alb),
-                    MetalArg::Buffer(&rr_wpos),
-                    MetalArg::Buffer(&rr_emit),
+                let pt_args: [Arg<'_>; 22] = [
+                    Arg::Accel(&gpu_scene.accel),
+                    Arg::Buffer(&gpu_scene.verts),
+                    Arg::Buffer(&gpu_scene.tri_indices),
+                    Arg::Buffer(&gpu_scene.tri_mats),
+                    Arg::Buffer(&gpu_scene.instances),
+                    Arg::Buffer(&gpu_scene.materials),
+                    Arg::Buffer(&gpu_scene.tex_descs),
+                    Arg::Buffer(&gpu_scene.tex_pixels),
+                    Arg::Buffer(&gpu_scene.lights),
+                    Arg::Buffer(&gpu_scene.env_header),
+                    Arg::Buffer(&gpu_scene.env_pixels),
+                    Arg::Buffer(&gpu_scene.env_row_cdf),
+                    Arg::Buffer(&gpu_scene.env_cond_cdf),
+                    Arg::Buffer(&fp_buf),
+                    Arg::Buffer(&out_buf),
+                    Arg::Buffer(&rr_diff_a),
+                    Arg::Buffer(&rr_spec_a),
+                    Arg::Buffer(&rr_diff_alb),
+                    Arg::Buffer(&rr_spec_alb),
+                    Arg::Buffer(&rr_wpos),
+                    Arg::Buffer(&rr_emit),
+                    Arg::Buffer(&gpu_scene.shader_ops),
                 ];
 
                 let dump_aov_dir = std::env::var("JOLTEON_DUMP_AOV")
@@ -490,7 +774,7 @@ mod imp {
                 let dump_raw_aovs = |dir: &std::path::Path| -> Result<(), String> {
                     std::fs::create_dir_all(dir)
                         .map_err(|e| format!("create dump dir '{}': {e}", dir.display()))?;
-                    let write_buf = |name: &str, buf: &MetalBuffer, bytes: usize| -> Result<(), String> {
+                    let write_buf = |name: &str, buf: &Buffer, bytes: usize| -> Result<(), String> {
                         std::fs::write(dir.join(name), buf.as_slice::<u8>(bytes))
                             .map_err(|e| format!("write {name}: {e}"))
                     };
@@ -510,7 +794,26 @@ mod imp {
                     Ok(())
                 };
 
+                let pso_pt = ctx.pso_pathtrace()?;
+                // Limit work per command buffer for high-sample stills. Each pixel
+                // keeps its full sample sequence and the denoiser sees the complete frame.
+                let rows = (500_000 / w.max(1) / cfg.spp.max(1) as usize).clamp(1, h);
+                let tiled = rows < h && cfg.spp > 128;
+                if tiled {
+                    for y in (0..h).step_by(rows) {
+                        let mut tile = fp;
+                        tile.flags_seed[3] = y as u32;
+                        let uniforms = ctx.device.new_buffer_from_slice(&[tile])?;
+                        let mut args = pt_args;
+                        args[13] = Arg::Buffer(&uniforms);
+                        ctx.queue.dispatch_2d_args_sync(pso_pt, &args, w, rows.min(h - y))?;
+                    }
+                }
                 if cfg.denoise != DenoiseMode::Off {
+                    let pso_rr_sharc_pre = ctx.pso_rr_sharc_pre()?;
+                    let pso_rr_kpcn_diffuse = ctx.pso_rr_kpcn_diffuse()?;
+                    let pso_rr_spec_filter = ctx.pso_rr_spec_filter()?;
+                    let pso_rr_remod = ctx.pso_rr_remod()?;
                     // Run Path Trace + full 7-pass MetalRR v6 (SHaRC + 1,416 B KPCN 1->2->4 + Specular 1->2 + Remod)
                     let np1 = ctx.device.new_buffer_from_slice(&[GpuNeuralParams {
                         dims: [cfg.width, cfg.height, cfg.width, cfg.height],
@@ -525,120 +828,124 @@ mod imp {
                         jit_flags: [0.0, 0.0, 0.0, 4.0],
                     }])?;
 
-                    let pre_args: [MetalArg<'_>; 8] = [
-                        MetalArg::Buffer(&np1),
-                        MetalArg::Buffer(&sharc_buf),
-                        MetalArg::Buffer(&out_buf),
-                        MetalArg::Buffer(&rr_diff_a),
-                        MetalArg::Buffer(&rr_spec_a),
-                        MetalArg::Buffer(&rr_wpos),
-                        MetalArg::Buffer(&rr_diff_b),
-                        MetalArg::Buffer(&rr_spec_b),
+                    let pre_args: [Arg<'_>; 8] = [
+                        Arg::Buffer(&np1),
+                        Arg::Buffer(&sharc_buf),
+                        Arg::Buffer(&out_buf),
+                        Arg::Buffer(&rr_diff_a),
+                        Arg::Buffer(&rr_spec_a),
+                        Arg::Buffer(&rr_wpos),
+                        Arg::Buffer(&rr_diff_b),
+                        Arg::Buffer(&rr_spec_b),
                     ];
-                    let d1_args: [MetalArg<'_>; 5] = [
-                        MetalArg::Buffer(&np1),
-                        MetalArg::Buffer(&ctx.rr_weights),
-                        MetalArg::Buffer(&out_buf),
-                        MetalArg::Buffer(&rr_diff_b),
-                        MetalArg::Buffer(&rr_diff_a),
+                    let d1_args: [Arg<'_>; 5] = [
+                        Arg::Buffer(&np1),
+                        Arg::Buffer(&ctx.rr_weights),
+                        Arg::Buffer(&out_buf),
+                        Arg::Buffer(&rr_diff_b),
+                        Arg::Buffer(&rr_diff_a),
                     ];
-                    let d2_args: [MetalArg<'_>; 5] = [
-                        MetalArg::Buffer(&np2),
-                        MetalArg::Buffer(&ctx.rr_weights),
-                        MetalArg::Buffer(&out_buf),
-                        MetalArg::Buffer(&rr_diff_a),
-                        MetalArg::Buffer(&rr_diff_b),
+                    let d2_args: [Arg<'_>; 5] = [
+                        Arg::Buffer(&np2),
+                        Arg::Buffer(&ctx.rr_weights),
+                        Arg::Buffer(&out_buf),
+                        Arg::Buffer(&rr_diff_a),
+                        Arg::Buffer(&rr_diff_b),
                     ];
-                    let d4_args: [MetalArg<'_>; 5] = [
-                        MetalArg::Buffer(&np4),
-                        MetalArg::Buffer(&ctx.rr_weights),
-                        MetalArg::Buffer(&out_buf),
-                        MetalArg::Buffer(&rr_diff_b),
-                        MetalArg::Buffer(&rr_diff_a),
+                    let d4_args: [Arg<'_>; 5] = [
+                        Arg::Buffer(&np4),
+                        Arg::Buffer(&ctx.rr_weights),
+                        Arg::Buffer(&out_buf),
+                        Arg::Buffer(&rr_diff_b),
+                        Arg::Buffer(&rr_diff_a),
                     ];
-                    let s1_args: [MetalArg<'_>; 5] = [
-                        MetalArg::Buffer(&np1),
-                        MetalArg::Buffer(&ctx.rr_weights),
-                        MetalArg::Buffer(&out_buf),
-                        MetalArg::Buffer(&rr_spec_b),
-                        MetalArg::Buffer(&rr_spec_a),
+                    let s1_args: [Arg<'_>; 5] = [
+                        Arg::Buffer(&np1),
+                        Arg::Buffer(&ctx.rr_weights),
+                        Arg::Buffer(&out_buf),
+                        Arg::Buffer(&rr_spec_b),
+                        Arg::Buffer(&rr_spec_a),
                     ];
-                    let s2_args: [MetalArg<'_>; 5] = [
-                        MetalArg::Buffer(&np2),
-                        MetalArg::Buffer(&ctx.rr_weights),
-                        MetalArg::Buffer(&out_buf),
-                        MetalArg::Buffer(&rr_spec_a),
-                        MetalArg::Buffer(&rr_spec_b),
+                    let s2_args: [Arg<'_>; 5] = [
+                        Arg::Buffer(&np2),
+                        Arg::Buffer(&ctx.rr_weights),
+                        Arg::Buffer(&out_buf),
+                        Arg::Buffer(&rr_spec_a),
+                        Arg::Buffer(&rr_spec_b),
                     ];
-                    let rem_args: [MetalArg<'_>; 7] = [
-                        MetalArg::Buffer(&np1),
-                        MetalArg::Buffer(&rr_diff_a),
-                        MetalArg::Buffer(&rr_spec_b),
-                        MetalArg::Buffer(&rr_diff_alb),
-                        MetalArg::Buffer(&rr_spec_alb),
-                        MetalArg::Buffer(&rr_emit),
-                        MetalArg::Buffer(&out_buf),
+                    let rem_args: [Arg<'_>; 7] = [
+                        Arg::Buffer(&np1),
+                        Arg::Buffer(&rr_diff_a),
+                        Arg::Buffer(&rr_spec_b),
+                        Arg::Buffer(&rr_diff_alb),
+                        Arg::Buffer(&rr_spec_alb),
+                        Arg::Buffer(&rr_emit),
+                        Arg::Buffer(&out_buf),
                     ];
-                    let fast_rem_args: [MetalArg<'_>; 7] = [
-                        MetalArg::Buffer(&np1),
-                        MetalArg::Buffer(&rr_diff_a),
-                        MetalArg::Buffer(&rr_spec_a),
-                        MetalArg::Buffer(&rr_diff_alb),
-                        MetalArg::Buffer(&rr_spec_alb),
-                        MetalArg::Buffer(&rr_emit),
-                        MetalArg::Buffer(&out_buf),
+                    let fast_rem_args: [Arg<'_>; 7] = [
+                        Arg::Buffer(&np1),
+                        Arg::Buffer(&rr_diff_a),
+                        Arg::Buffer(&rr_spec_a),
+                        Arg::Buffer(&rr_diff_alb),
+                        Arg::Buffer(&rr_spec_alb),
+                        Arg::Buffer(&rr_emit),
+                        Arg::Buffer(&out_buf),
                     ];
 
-                    if let Some(ref dir) = dump_aov_dir {
-                        // Split dispatch only when dumping pre-denoise AOVs for Colab autoresearch training
-                        ctx.queue.dispatch_2d_args_sync(&ctx.pso_pathtrace, &pt_args, w, h)?;
-                        dump_raw_aovs(dir)?;
+                    if tiled || dump_aov_dir.is_some() {
+                        if !tiled {
+                            ctx.queue.dispatch_2d_args_sync(pso_pt, &pt_args, w, h)?;
+                        }
+                        if let Some(ref dir) = dump_aov_dir { dump_raw_aovs(dir)?; }
                         if cfg.denoise == DenoiseMode::Fast3x3 {
                             ctx.queue.dispatch_2d_chain_sync(&[
-                                (&ctx.pso_rr_sharc_pre, &pre_args, w, h),
-                                (&ctx.pso_rr_kpcn_diffuse, &d1_args, w, h),
-                                (&ctx.pso_rr_spec_filter, &s1_args, w, h),
-                                (&ctx.pso_rr_remod, &fast_rem_args, w, h),
+                                (pso_rr_sharc_pre, &pre_args, w, h),
+                                (pso_rr_kpcn_diffuse, &d1_args, w, h),
+                                (pso_rr_spec_filter, &s1_args, w, h),
+                                (pso_rr_remod, &fast_rem_args, w, h),
                             ])?;
                         } else {
                             ctx.queue.dispatch_2d_chain_sync(&[
-                                (&ctx.pso_rr_sharc_pre, &pre_args, w, h),
-                                (&ctx.pso_rr_kpcn_diffuse, &d1_args, w, h),
-                                (&ctx.pso_rr_kpcn_diffuse, &d2_args, w, h),
-                                (&ctx.pso_rr_kpcn_diffuse, &d4_args, w, h),
-                                (&ctx.pso_rr_spec_filter, &s1_args, w, h),
-                                (&ctx.pso_rr_spec_filter, &s2_args, w, h),
-                                (&ctx.pso_rr_remod, &rem_args, w, h),
+                                (pso_rr_sharc_pre, &pre_args, w, h),
+                                (pso_rr_kpcn_diffuse, &d1_args, w, h),
+                                (pso_rr_kpcn_diffuse, &d2_args, w, h),
+                                (pso_rr_kpcn_diffuse, &d4_args, w, h),
+                                (pso_rr_spec_filter, &s1_args, w, h),
+                                (pso_rr_spec_filter, &s2_args, w, h),
+                                (pso_rr_remod, &rem_args, w, h),
                             ])?;
                         }
-                        std::fs::write(
-                            dir.join("gpu_denoised_pixel_out.f32"),
-                            out_buf.as_slice::<u8>(n * std::mem::size_of::<GpuPixelOut>()),
-                        )
-                        .map_err(|e| format!("write gpu_denoised_pixel_out.f32: {e}"))?;
+                        if let Some(ref dir) = dump_aov_dir {
+                            std::fs::write(
+                                dir.join("gpu_denoised_pixel_out.f32"),
+                                out_buf.as_slice::<u8>(n * std::mem::size_of::<GpuPixelOut>()),
+                            ).map_err(|e| format!("write gpu_denoised_pixel_out.f32: {e}"))?;
+                        }
                     } else if cfg.denoise == DenoiseMode::Fast3x3 {
                         ctx.queue.dispatch_2d_chain_sync(&[
-                            (&ctx.pso_pathtrace, &pt_args, w, h),
-                            (&ctx.pso_rr_sharc_pre, &pre_args, w, h),
-                            (&ctx.pso_rr_kpcn_diffuse, &d1_args, w, h),
-                            (&ctx.pso_rr_spec_filter, &s1_args, w, h),
-                            (&ctx.pso_rr_remod, &fast_rem_args, w, h),
+                            (pso_pt, &pt_args, w, h),
+                            (pso_rr_sharc_pre, &pre_args, w, h),
+                            (pso_rr_kpcn_diffuse, &d1_args, w, h),
+                            (pso_rr_spec_filter, &s1_args, w, h),
+                            (pso_rr_remod, &fast_rem_args, w, h),
                         ])?;
                     } else {
                         ctx.queue.dispatch_2d_chain_sync(&[
-                            (&ctx.pso_pathtrace, &pt_args, w, h),
-                            (&ctx.pso_rr_sharc_pre, &pre_args, w, h),
-                            (&ctx.pso_rr_kpcn_diffuse, &d1_args, w, h),
-                            (&ctx.pso_rr_kpcn_diffuse, &d2_args, w, h),
-                            (&ctx.pso_rr_kpcn_diffuse, &d4_args, w, h),
-                            (&ctx.pso_rr_spec_filter, &s1_args, w, h),
-                            (&ctx.pso_rr_spec_filter, &s2_args, w, h),
-                            (&ctx.pso_rr_remod, &rem_args, w, h),
+                            (pso_pt, &pt_args, w, h),
+                            (pso_rr_sharc_pre, &pre_args, w, h),
+                            (pso_rr_kpcn_diffuse, &d1_args, w, h),
+                            (pso_rr_kpcn_diffuse, &d2_args, w, h),
+                            (pso_rr_kpcn_diffuse, &d4_args, w, h),
+                            (pso_rr_spec_filter, &s1_args, w, h),
+                            (pso_rr_spec_filter, &s2_args, w, h),
+                            (pso_rr_remod, &rem_args, w, h),
                         ])?;
                     }
                     gpu_rr_applied = true;
                 } else {
-                    ctx.queue.dispatch_2d_args_sync(&ctx.pso_pathtrace, &pt_args, w, h)?;
+                    if !tiled {
+                        ctx.queue.dispatch_2d_args_sync(pso_pt, &pt_args, w, h)?;
+                    }
                     if let Some(ref dir) = dump_aov_dir {
                         dump_raw_aovs(dir)?;
                     }
@@ -654,8 +961,8 @@ mod imp {
                 } else {
                     1.0
                 };
-                let rw = ((((cfg.width as f32 * scale + 0.5) as u32) + 1) & !1).max(32);
-                let rh = ((((cfg.height as f32 * scale + 0.5) as u32) + 1) & !1).max(32);
+                let rw = scaled_extent(cfg.width, scale);
+                let rh = scaled_extent(cfg.height, scale);
                 let mut rt_cfg = *cfg;
                 rt_cfg.width = rw;
                 rt_cfg.height = rh;
@@ -666,13 +973,18 @@ mod imp {
                     cfg.taa_frames.max(1)
                 };
                 let n = (rw * rh) as usize;
-                let out_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<GpuPixelOut>())?;
+                let out_buf = ctx.device.new_readback_buffer(n * std::mem::size_of::<GpuPixelOut>())?;
                 let history_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<[f32; 4]>())?;
                 let mv_buf = ctx.device.new_buffer_empty(n * std::mem::size_of::<[f32; 2]>())?;
                 let mut fp_buf = ctx.device.new_buffer_empty(std::mem::size_of::<GpuFrameParams>())?;
 
+                let pso_rt = ctx.pso_realtime()?;
                 let use_metal_sr = cfg.engine == RenderEngineKind::Realtime && (rw != cfg.width || rh != cfg.height);
                 if use_metal_sr {
+                    let pso_sr_analysis = ctx.pso_sr_analysis()?;
+                    let pso_sr_resolve = ctx.pso_sr_resolve()?;
+                    let pso_copy_prev_nd = ctx.pso_copy_prev_nd()?;
+                    let pso_tonemap_cas_sr = ctx.pso_tonemap_cas_sr()?;
                     let mut sess = GpuRealtimeSession::new_with_out(ctx, rw, rh, cfg.width, cfg.height)?;
                     for f in 0..frames {
                         let jit = if frames > 1 {
@@ -683,7 +995,8 @@ mod imp {
                         };
                         let fp = build_frame_params(
                             &scene.camera, &rt_cfg, gpu_scene.root_node, gpu_scene.num_lights,
-                            gpu_scene.has_transmissive, gpu_scene.has_alpha_mask, f, jit, Some(&scene.camera), 0.0, true,
+                            gpu_scene.has_transmissive, gpu_scene.has_alpha_mask, gpu_scene.has_area_lights,
+                            f, jit, Some(&scene.camera), 0.0, true,
                         );
                         sess.fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
                         sess.np_buf.as_mut_slice::<GpuNeuralParams>(1)[0] = GpuNeuralParams {
@@ -695,54 +1008,58 @@ mod imp {
                         } else {
                             (&sess.sr_hist_a, &sess.sr_hist_b)
                         };
-                        let rt_args: [MetalArg<'_>; 12] = [
-                            MetalArg::Accel(&gpu_scene.accel),
-                            MetalArg::Buffer(&gpu_scene.tri_shades),
-                            MetalArg::Buffer(&gpu_scene.materials),
-                            MetalArg::Buffer(&gpu_scene.tex_descs),
-                            MetalArg::Buffer(&gpu_scene.tex_pixels),
-                            MetalArg::Buffer(&gpu_scene.lights),
-                            MetalArg::Buffer(&gpu_scene.env_header),
-                            MetalArg::Buffer(&gpu_scene.env_pixels),
-                            MetalArg::Buffer(&sess.fp_buf),
-                            MetalArg::Buffer(&sess.out_buf),
-                            MetalArg::Buffer(&sess.history_buf),
-                            MetalArg::Buffer(&sess.mv_buf),
+                        let rt_args: [Arg<'_>; 16] = [
+                            Arg::Accel(&gpu_scene.accel),
+                            Arg::Buffer(&gpu_scene.verts),
+                            Arg::Buffer(&gpu_scene.tri_indices),
+                            Arg::Buffer(&gpu_scene.tri_mats),
+                            Arg::Buffer(&gpu_scene.instances),
+                            Arg::Buffer(&gpu_scene.materials),
+                            Arg::Buffer(&gpu_scene.tex_descs),
+                            Arg::Buffer(&gpu_scene.tex_pixels),
+                            Arg::Buffer(&gpu_scene.lights),
+                            Arg::Buffer(&gpu_scene.env_header),
+                            Arg::Buffer(&gpu_scene.env_pixels),
+                            Arg::Buffer(&sess.fp_buf),
+                            Arg::Buffer(&sess.out_buf),
+                            Arg::Buffer(&sess.history_buf),
+                            Arg::Buffer(&sess.mv_buf),
+                            Arg::Buffer(&gpu_scene.shader_ops),
                         ];
-                        let sr1_args: [MetalArg<'_>; 10] = [
-                            MetalArg::Buffer(&sess.np_buf),
-                            MetalArg::Buffer(&ctx.sr_weights),
-                            MetalArg::Buffer(&sess.out_buf),
-                            MetalArg::Buffer(&sess.mv_buf),
-                            MetalArg::Buffer(prev_h),
-                            MetalArg::Buffer(&sess.prev_nd_buf),
-                            MetalArg::Buffer(&sess.sr_ctrl0),
-                            MetalArg::Buffer(&sess.sr_ctrl1),
-                            MetalArg::Buffer(&sess.sr_ycc_m1),
-                            MetalArg::Buffer(&sess.sr_ycc_sig),
+                        let sr1_args: [Arg<'_>; 10] = [
+                            Arg::Buffer(&sess.np_buf),
+                            Arg::Buffer(&ctx.sr_weights),
+                            Arg::Buffer(&sess.out_buf),
+                            Arg::Buffer(&sess.mv_buf),
+                            Arg::Buffer(prev_h),
+                            Arg::Buffer(&sess.prev_nd_buf),
+                            Arg::Buffer(&sess.sr_ctrl0),
+                            Arg::Buffer(&sess.sr_ctrl1),
+                            Arg::Buffer(&sess.sr_ycc_m1),
+                            Arg::Buffer(&sess.sr_ycc_sig),
                         ];
-                        let sr2_args: [MetalArg<'_>; 10] = [
-                            MetalArg::Buffer(&sess.np_buf),
-                            MetalArg::Buffer(&sess.out_buf),
-                            MetalArg::Buffer(&sess.mv_buf),
-                            MetalArg::Buffer(&sess.sr_ctrl0),
-                            MetalArg::Buffer(&sess.sr_ctrl1),
-                            MetalArg::Buffer(&sess.sr_ycc_m1),
-                            MetalArg::Buffer(&sess.sr_ycc_sig),
-                            MetalArg::Buffer(prev_h),
-                            MetalArg::Buffer(&sess.prev_nd_buf),
-                            MetalArg::Buffer(curr_h),
+                        let sr2_args: [Arg<'_>; 10] = [
+                            Arg::Buffer(&sess.np_buf),
+                            Arg::Buffer(&sess.out_buf),
+                            Arg::Buffer(&sess.mv_buf),
+                            Arg::Buffer(&sess.sr_ctrl0),
+                            Arg::Buffer(&sess.sr_ctrl1),
+                            Arg::Buffer(&sess.sr_ycc_m1),
+                            Arg::Buffer(&sess.sr_ycc_sig),
+                            Arg::Buffer(prev_h),
+                            Arg::Buffer(&sess.prev_nd_buf),
+                            Arg::Buffer(curr_h),
                         ];
-                        let cp_args: [MetalArg<'_>; 3] = [
-                            MetalArg::Buffer(&sess.np_buf),
-                            MetalArg::Buffer(&sess.out_buf),
-                            MetalArg::Buffer(&sess.prev_nd_buf),
+                        let cp_args: [Arg<'_>; 3] = [
+                            Arg::Buffer(&sess.np_buf),
+                            Arg::Buffer(&sess.out_buf),
+                            Arg::Buffer(&sess.prev_nd_buf),
                         ];
                         ctx.queue.dispatch_2d_chain_sync(&[
-                            (&ctx.pso_realtime, &rt_args, rw as usize, rh as usize),
-                            (&ctx.pso_sr_analysis, &sr1_args, rw as usize, rh as usize),
-                            (&ctx.pso_sr_resolve, &sr2_args, cfg.width as usize, cfg.height as usize),
-                            (&ctx.pso_copy_prev_nd, &cp_args, rw as usize, rh as usize),
+                            (pso_rt, &rt_args, rw as usize, rh as usize),
+                            (pso_sr_analysis, &sr1_args, rw as usize, rh as usize),
+                            (pso_sr_resolve, &sr2_args, cfg.width as usize, cfg.height as usize),
+                            (pso_copy_prev_nd, &cp_args, rw as usize, rh as usize),
                         ])?;
                         sess.ping_pong = !sess.ping_pong;
                     }
@@ -761,11 +1078,12 @@ mod imp {
                         ],
                     };
                     ctx.queue.dispatch_2d_args_sync(
-                        &ctx.pso_tonemap_cas_sr,
+                        pso_tonemap_cas_sr,
                         &[
-                            MetalArg::Buffer(final_h),
-                            MetalArg::Buffer(&sess.pp_buf),
-                            MetalArg::Buffer(&sess.rgba8_buf),
+                            Arg::Buffer(final_h),
+                            Arg::Buffer(&sess.pp_buf),
+                            Arg::Buffer(&sess.rgba8_buf),
+                            Arg::Buffer(&ctx.filmic_lut),
                         ],
                         cfg.width as usize,
                         cfg.height as usize,
@@ -776,10 +1094,10 @@ mod imp {
                     audit_cfg.width = rw;
                     audit_cfg.height = rh;
                     let audit_rgba = postfx::resolve_to_rgba8(&rb, cfg.tonemap, cfg.exposure_ev, cfg.auto_exposure, cfg.transparent_bg);
-                    let audit = oracle::audit_render(scene, &bvh, &rb, &audit_rgba, &audit_cfg, elapsed_ms);
+                    let audit = oracle::audit_render_no_bvh(scene, &rb, &audit_rgba, &audit_cfg, elapsed_ms);
                     let mut summary = audit.format_summary(scene, cfg);
-                    let metal_tag = format!(" metal({}+sr):", ctx.device_name());
-                    summary = summary.replacen(" cpu:", &metal_tag, 1);
+                    let backend_tag = format!(" {BACKEND_NAME}({}+sr):", ctx.device_name());
+                    summary = summary.replacen(" cpu:", &backend_tag, 1);
                     return Ok(RenderOutput { buffers: rb, rgba8: sr_rgba8, audit, summary });
                 }
 
@@ -798,6 +1116,7 @@ mod imp {
                         gpu_scene.num_lights,
                         gpu_scene.has_transmissive,
                         gpu_scene.has_alpha_mask,
+                        gpu_scene.has_area_lights,
                         f,
                         jit,
                         Some(&scene.camera),
@@ -805,22 +1124,26 @@ mod imp {
                         true,
                     );
                     fp_buf.as_mut_slice::<GpuFrameParams>(1)[0] = fp;
-                    let args: [MetalArg<'_>; 12] = [
-                        MetalArg::Accel(&gpu_scene.accel),
-                        MetalArg::Buffer(&gpu_scene.tri_shades),
-                        MetalArg::Buffer(&gpu_scene.materials),
-                        MetalArg::Buffer(&gpu_scene.tex_descs),
-                        MetalArg::Buffer(&gpu_scene.tex_pixels),
-                        MetalArg::Buffer(&gpu_scene.lights),
-                        MetalArg::Buffer(&gpu_scene.env_header),
-                        MetalArg::Buffer(&gpu_scene.env_pixels),
-                        MetalArg::Buffer(&fp_buf),
-                        MetalArg::Buffer(&out_buf),
-                        MetalArg::Buffer(&history_buf),
-                        MetalArg::Buffer(&mv_buf),
+                    let args: [Arg<'_>; 16] = [
+                        Arg::Accel(&gpu_scene.accel),
+                        Arg::Buffer(&gpu_scene.verts),
+                        Arg::Buffer(&gpu_scene.tri_indices),
+                        Arg::Buffer(&gpu_scene.tri_mats),
+                        Arg::Buffer(&gpu_scene.instances),
+                        Arg::Buffer(&gpu_scene.materials),
+                        Arg::Buffer(&gpu_scene.tex_descs),
+                        Arg::Buffer(&gpu_scene.tex_pixels),
+                        Arg::Buffer(&gpu_scene.lights),
+                        Arg::Buffer(&gpu_scene.env_header),
+                        Arg::Buffer(&gpu_scene.env_pixels),
+                        Arg::Buffer(&fp_buf),
+                        Arg::Buffer(&out_buf),
+                        Arg::Buffer(&history_buf),
+                        Arg::Buffer(&mv_buf),
+                        Arg::Buffer(&gpu_scene.shader_ops),
                     ];
                     ctx.queue.dispatch_2d_args_sync(
-                        &ctx.pso_realtime,
+                        pso_rt,
                         &args,
                         rw as usize,
                         rh as usize,
@@ -874,16 +1197,16 @@ mod imp {
         } else {
             rgba8.clone()
         };
-        let audit = oracle::audit_render(scene, &bvh, &buffers, &audit_rgba, &audit_cfg, elapsed_ms);
+        let audit = oracle::audit_render_no_bvh(scene, &buffers, &audit_rgba, &audit_cfg, elapsed_ms);
         let mut summary = audit.format_summary(scene, cfg);
         let suffix = if gpu_rr_applied { "+rr" } else { "" };
-        let metal_tag = format!(" metal({}{suffix}):", ctx.device_name());
-        summary = summary.replacen(" cpu:", &metal_tag, 1);
+        let backend_tag = format!(" {BACKEND_NAME}({}{suffix}):", ctx.device_name());
+        summary = summary.replacen(" cpu:", &backend_tag, 1);
 
         Ok(RenderOutput { buffers, rgba8, audit, summary })
     }
 
-    /// Single zero-reupload Real-Time GPU frame step (100% GPU: Metal 3 HW-BVH + optional `MetalSR` v6 + AgX + CAS in 1 command buffer!).
+    /// Render one realtime GPU frame using the resident scene and temporal history.
     pub fn render_realtime_step_gpu(
         ctx: &GpuContext,
         gpu_scene: &GpuUploadedScene,
@@ -892,8 +1215,8 @@ mod imp {
         session: &mut GpuRealtimeSession,
     ) -> Result<Vec<u8>, String> {
         let scale = cfg.rt_render_scale.clamp(0.5, 1.0);
-        let rw = ((((cfg.width as f32 * scale + 0.5) as u32) + 1) & !1).max(32);
-        let rh = ((((cfg.height as f32 * scale + 0.5) as u32) + 1) & !1).max(32);
+        let rw = scaled_extent(cfg.width, scale);
+        let rh = scaled_extent(cfg.height, scale);
         let ow = cfg.width;
         let oh = cfg.height;
         session.ensure_size(ctx, rw, rh, ow, oh)?;
@@ -918,6 +1241,7 @@ mod imp {
             gpu_scene.num_lights,
             gpu_scene.has_transmissive,
             gpu_scene.has_alpha_mask,
+            gpu_scene.has_area_lights,
             session.frame_idx,
             jit,
             session.prev_cam.as_ref(),
@@ -937,22 +1261,31 @@ mod imp {
         };
         session.pp_buf.as_mut_slice::<GpuPostParams>(1)[0] = pp;
 
-        let args1: [MetalArg<'_>; 12] = [
-            MetalArg::Accel(&gpu_scene.accel),
-            MetalArg::Buffer(&gpu_scene.tri_shades),
-            MetalArg::Buffer(&gpu_scene.materials),
-            MetalArg::Buffer(&gpu_scene.tex_descs),
-            MetalArg::Buffer(&gpu_scene.tex_pixels),
-            MetalArg::Buffer(&gpu_scene.lights),
-            MetalArg::Buffer(&gpu_scene.env_header),
-            MetalArg::Buffer(&gpu_scene.env_pixels),
-            MetalArg::Buffer(&session.fp_buf),
-            MetalArg::Buffer(&session.out_buf),
-            MetalArg::Buffer(&session.history_buf),
-            MetalArg::Buffer(&session.mv_buf),
+        let args1: [Arg<'_>; 16] = [
+            Arg::Accel(&gpu_scene.accel),
+            Arg::Buffer(&gpu_scene.verts),
+            Arg::Buffer(&gpu_scene.tri_indices),
+            Arg::Buffer(&gpu_scene.tri_mats),
+            Arg::Buffer(&gpu_scene.instances),
+            Arg::Buffer(&gpu_scene.materials),
+            Arg::Buffer(&gpu_scene.tex_descs),
+            Arg::Buffer(&gpu_scene.tex_pixels),
+            Arg::Buffer(&gpu_scene.lights),
+            Arg::Buffer(&gpu_scene.env_header),
+            Arg::Buffer(&gpu_scene.env_pixels),
+            Arg::Buffer(&session.fp_buf),
+            Arg::Buffer(&session.out_buf),
+            Arg::Buffer(&session.history_buf),
+            Arg::Buffer(&session.mv_buf),
+            Arg::Buffer(&gpu_scene.shader_ops),
         ];
 
+        let pso_rt = ctx.pso_realtime()?;
         if use_metal_sr {
+            let pso_sr_analysis = ctx.pso_sr_analysis()?;
+            let pso_sr_resolve = ctx.pso_sr_resolve()?;
+            let pso_copy_prev_nd = ctx.pso_copy_prev_nd()?;
+            let pso_tonemap_cas_sr = ctx.pso_tonemap_cas_sr()?;
             session.np_buf.as_mut_slice::<GpuNeuralParams>(1)[0] = GpuNeuralParams {
                 dims: [rw, rh, ow, oh],
                 jit_flags: [jit.0, jit.1, if session.frame_idx == 0 { 1.0 } else { 0.0 }, 0.0],
@@ -962,57 +1295,60 @@ mod imp {
             } else {
                 (&session.sr_hist_a, &session.sr_hist_b)
             };
-            let sr1: [MetalArg<'_>; 10] = [
-                MetalArg::Buffer(&session.np_buf),
-                MetalArg::Buffer(&ctx.sr_weights),
-                MetalArg::Buffer(&session.out_buf),
-                MetalArg::Buffer(&session.mv_buf),
-                MetalArg::Buffer(prev_h),
-                MetalArg::Buffer(&session.prev_nd_buf),
-                MetalArg::Buffer(&session.sr_ctrl0),
-                MetalArg::Buffer(&session.sr_ctrl1),
-                MetalArg::Buffer(&session.sr_ycc_m1),
-                MetalArg::Buffer(&session.sr_ycc_sig),
+            let sr1: [Arg<'_>; 10] = [
+                Arg::Buffer(&session.np_buf),
+                Arg::Buffer(&ctx.sr_weights),
+                Arg::Buffer(&session.out_buf),
+                Arg::Buffer(&session.mv_buf),
+                Arg::Buffer(prev_h),
+                Arg::Buffer(&session.prev_nd_buf),
+                Arg::Buffer(&session.sr_ctrl0),
+                Arg::Buffer(&session.sr_ctrl1),
+                Arg::Buffer(&session.sr_ycc_m1),
+                Arg::Buffer(&session.sr_ycc_sig),
             ];
-            let sr2: [MetalArg<'_>; 10] = [
-                MetalArg::Buffer(&session.np_buf),
-                MetalArg::Buffer(&session.out_buf),
-                MetalArg::Buffer(&session.mv_buf),
-                MetalArg::Buffer(&session.sr_ctrl0),
-                MetalArg::Buffer(&session.sr_ctrl1),
-                MetalArg::Buffer(&session.sr_ycc_m1),
-                MetalArg::Buffer(&session.sr_ycc_sig),
-                MetalArg::Buffer(prev_h),
-                MetalArg::Buffer(&session.prev_nd_buf),
-                MetalArg::Buffer(curr_h),
+            let sr2: [Arg<'_>; 10] = [
+                Arg::Buffer(&session.np_buf),
+                Arg::Buffer(&session.out_buf),
+                Arg::Buffer(&session.mv_buf),
+                Arg::Buffer(&session.sr_ctrl0),
+                Arg::Buffer(&session.sr_ctrl1),
+                Arg::Buffer(&session.sr_ycc_m1),
+                Arg::Buffer(&session.sr_ycc_sig),
+                Arg::Buffer(prev_h),
+                Arg::Buffer(&session.prev_nd_buf),
+                Arg::Buffer(curr_h),
             ];
-            let cp: [MetalArg<'_>; 3] = [
-                MetalArg::Buffer(&session.np_buf),
-                MetalArg::Buffer(&session.out_buf),
-                MetalArg::Buffer(&session.prev_nd_buf),
+            let cp: [Arg<'_>; 3] = [
+                Arg::Buffer(&session.np_buf),
+                Arg::Buffer(&session.out_buf),
+                Arg::Buffer(&session.prev_nd_buf),
             ];
-            let tm: [MetalArg<'_>; 3] = [
-                MetalArg::Buffer(curr_h),
-                MetalArg::Buffer(&session.pp_buf),
-                MetalArg::Buffer(&session.rgba8_buf),
+            let tm: [Arg<'_>; 4] = [
+                Arg::Buffer(curr_h),
+                Arg::Buffer(&session.pp_buf),
+                Arg::Buffer(&session.rgba8_buf),
+                Arg::Buffer(&ctx.filmic_lut),
             ];
             ctx.queue.dispatch_2d_chain_sync(&[
-                (&ctx.pso_realtime, &args1, rw as usize, rh as usize),
-                (&ctx.pso_sr_analysis, &sr1, rw as usize, rh as usize),
-                (&ctx.pso_sr_resolve, &sr2, ow as usize, oh as usize),
-                (&ctx.pso_copy_prev_nd, &cp, rw as usize, rh as usize),
-                (&ctx.pso_tonemap_cas_sr, &tm, ow as usize, oh as usize),
+                (pso_rt, &args1, rw as usize, rh as usize),
+                (pso_sr_analysis, &sr1, rw as usize, rh as usize),
+                (pso_sr_resolve, &sr2, ow as usize, oh as usize),
+                (pso_copy_prev_nd, &cp, rw as usize, rh as usize),
+                (pso_tonemap_cas_sr, &tm, ow as usize, oh as usize),
             ])?;
             session.ping_pong = !session.ping_pong;
         } else {
-            let args2: [MetalArg<'_>; 3] = [
-                MetalArg::Buffer(&session.out_buf),
-                MetalArg::Buffer(&session.pp_buf),
-                MetalArg::Buffer(&session.rgba8_buf),
+            let pso_tonemap_cas = ctx.pso_tonemap_cas()?;
+            let args2: [Arg<'_>; 4] = [
+                Arg::Buffer(&session.out_buf),
+                Arg::Buffer(&session.pp_buf),
+                Arg::Buffer(&session.rgba8_buf),
+                Arg::Buffer(&ctx.filmic_lut),
             ];
             ctx.queue.dispatch_2d_chain_sync(&[
-                (&ctx.pso_realtime, &args1, rw as usize, rh as usize),
-                (&ctx.pso_tonemap_cas, &args2, ow as usize, oh as usize),
+                (pso_rt, &args1, rw as usize, rh as usize),
+                (pso_tonemap_cas, &args2, ow as usize, oh as usize),
             ])?;
         }
 
@@ -1023,40 +1359,51 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod imp {
     use jolteon_bvh::SceneBvh;
     use jolteon_cpu::env::BakedEnv;
     use jolteon_cpu::RenderOutput;
     use jolteon_ir::{RenderConfig, Scene};
 
+    pub const BACKEND_NAME: &str = "unavailable";
     pub struct GpuContext;
     impl GpuContext {
         pub fn new() -> Result<Self, String> {
-            Err("Metal GPU backend requires macOS (falling back to Tier 1 CPU)".into())
+            Err("No GPU backend for this operating system (falling back to Tier 1 CPU)".into())
         }
         pub fn new_with_weights(_sr: Option<&[u8]>, _rr: Option<&[u8]>) -> Result<Self, String> {
-            Err("Metal GPU backend requires macOS (falling back to Tier 1 CPU)".into())
+            Err("No GPU backend for this operating system (falling back to Tier 1 CPU)".into())
         }
         pub fn device_name(&self) -> &str { "none" }
     }
 
     pub struct GpuUploadedScene;
     impl GpuUploadedScene {
+        pub fn upload_scene(
+            _ctx: &GpuContext,
+            _scene: &Scene,
+            _env: &BakedEnv,
+            _include_hulls: bool,
+            _lod_level: u8,
+        ) -> Result<Self, String> {
+            Err("No GPU backend for this operating system".into())
+        }
+
         pub fn upload(_ctx: &GpuContext, _scene: &Scene, _bvh: &SceneBvh, _env: &BakedEnv) -> Result<Self, String> {
-            Err("Metal GPU backend requires macOS".into())
+            Err("No GPU backend for this operating system".into())
         }
     }
 
     pub struct GpuRealtimeSession;
     impl GpuRealtimeSession {
         pub fn new(_ctx: &GpuContext, _w: u32, _h: u32, _nl: usize) -> Result<Self, String> {
-            Err("Metal GPU backend requires macOS".into())
+            Err("No GPU backend for this operating system".into())
         }
     }
 
     pub fn render_scene_gpu(_ctx: &GpuContext, _scene: &Scene, _cfg: &RenderConfig) -> Result<RenderOutput, String> {
-        Err("Metal GPU backend requires macOS".into())
+        Err("No GPU backend for this operating system".into())
     }
 
     pub fn render_realtime_step_gpu(
@@ -1066,12 +1413,12 @@ mod imp {
         _cfg: &RenderConfig,
         _session: &mut GpuRealtimeSession,
     ) -> Result<Vec<u8>, String> {
-        Err("Metal GPU backend requires macOS".into())
+        Err("No GPU backend for this operating system".into())
     }
 }
 
 pub use imp::{
-    render_realtime_step_gpu, render_scene_gpu, GpuContext, GpuRealtimeSession, GpuUploadedScene,
+    render_realtime_step_gpu, render_scene_gpu, GpuContext, GpuRealtimeSession, GpuUploadedScene, BACKEND_NAME,
 };
 
 #[cfg(test)]
@@ -1117,57 +1464,167 @@ mod tests {
     }
 
     #[test]
-    fn gpu_struct_layouts_match_metal() {
+    fn embedded_vulkan_kernels_match_shader_inputs() {
+        let preamble = crate::shader_preamble::generate();
+        let inputs = [include_str!("shaders.metal"), include_str!("../vulkan/ray_query.slang"),
+            include_str!("../vulkan/compile.py"), &preamble];
+        let mut hash = 0xcbf29ce484222325u64;
+        for input in inputs {
+            for byte in input.replace("\r\n", "\n").bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
+        }
+        assert_eq!(format!("{hash:016x}"), include_str!("../vulkan/spv/inputs.fnv").trim(),
+            "shader inputs changed; rebuild the Vulkan modules with vulkan/compile.py");
+    }
+
+    #[test]
+    fn alpha_mask_controls_gpu_primary_visibility() {
+        let Some(ctx) = test_gpu_context() else { return };
+        let mut scene = make_test_scene();
+        let sphere = scene.objects[1].id;
+        let mat = scene.objects[1].material_override.unwrap() as usize;
+        let cfg = RenderConfig { width: 37, height: 45, engine: RenderEngineKind::Path,
+            spp: 1, denoise: jolteon_ir::DenoiseMode::Off, ..RenderConfig::default() };
+        scene.materials[mat].pbr.flags |= jolteon_ir::LOBE_ALPHA_MASK;
+        scene.materials[mat].pbr.alpha_cutoff = 0.5;
+        let render = |s: &Scene| render_scene_gpu(&ctx, s, &cfg).unwrap().buffers.obj_id;
+        assert!(render(&scene).contains(&sphere));
+        scene.materials[mat].pbr.opacity = 0.0;
+        let ids = render(&scene);
+        assert!(!ids.contains(&sphere));
+        assert!(ids.contains(&scene.objects[0].id));
+    }
+
+    #[test]
+    fn scaled_realtime_resolves_filmic_and_preserves_output_size() {
+        let Some(ctx) = test_gpu_context() else { return };
+        let scene = make_test_scene();
+        let bvh = SceneBvh::build(&scene, false, 0);
+        let env = BakedEnv::build(&scene.env);
+        let uploaded = GpuUploadedScene::upload(&ctx, &scene, &bvh, &env).unwrap();
+        let mut session = GpuRealtimeSession::new(&ctx, 32, 32, scene.lights.len()).unwrap();
+        let cfg = RenderConfig {
+            engine: RenderEngineKind::Realtime, width: 65, height: 53, rt_render_scale: 0.5,
+            tonemap: jolteon_ir::ToneMapper::Filmic, ..RenderConfig::default()
+        };
+        for _ in 0..2 {
+            let rgba = render_realtime_step_gpu(&ctx, &uploaded, &scene, &cfg, &mut session).unwrap();
+            assert_eq!(rgba.len(), 65 * 53 * 4);
+            assert!(rgba.chunks_exact(4).any(|pixel| pixel[0] > 10 && pixel[0] < 245));
+        }
+        let fast = RenderConfig { engine: RenderEngineKind::Fast, ..cfg };
+        let frame = render_scene_gpu(&ctx, &scene, &fast).unwrap();
+        assert_eq!((frame.buffers.width, frame.buffers.height), (65, 53));
+        assert_eq!(frame.rgba8.len(), 65 * 53 * 4);
+    }
+
+    #[test]
+    fn gpu_struct_layouts_match_shaders() {
         assert_eq!(std::mem::size_of::<Bvh4Node>(), 128);
         assert_eq!(std::mem::size_of::<Tri4SoA>(), 160);
-        assert_eq!(std::mem::size_of::<upload::GpuTriShade>(), 128);
-        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 144);
+        assert_eq!(std::mem::size_of::<upload::GpuVertex>(), 32);
+        assert_eq!(std::mem::size_of::<upload::GpuInstance>(), 112);
+        assert_eq!(std::mem::size_of::<upload::GpuMaterial>(), 176);
         assert_eq!(std::mem::size_of::<upload::GpuTexDesc>(), 16);
-        assert_eq!(std::mem::size_of::<upload::GpuLight>(), 80);
+        assert_eq!(std::mem::size_of::<upload::GpuLight>(), 112);
         assert_eq!(std::mem::size_of::<upload::GpuEnvHeader>(), 192);
-        assert_eq!(std::mem::size_of::<upload::GpuFrameParams>(), 192);
+        assert_eq!(std::mem::size_of::<upload::GpuFrameParams>(), 240);
         assert_eq!(std::mem::size_of::<upload::GpuNeuralParams>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuPostParams>(), 32);
         assert_eq!(std::mem::size_of::<upload::GpuPixelOut>(), 64);
     }
 
-    #[test]
-    fn gpu_scene_packing_and_optional_metal_smoke() {
-        let scene = make_test_scene();
-        let bvh = SceneBvh::build(&scene, false, 0);
-        let env = BakedEnv::build(&scene.env);
-        let packed = upload::pack_scene_for_gpu(&scene, &bvh, &env);
-        assert_eq!(packed.tri_shades.len(), bvh.tris.len());
-        assert_eq!(packed.materials.len(), scene.materials.len());
-        assert!(!packed.env_pixels.is_empty());
-
-        // If JOLTEON_REQUIRE_GPU=1 is set (host GPU gate), Metal MUST be available (never silently skip!).
+    fn test_gpu_context() -> Option<GpuContext> {
+        // If JOLTEON_REQUIRE_GPU=1 is set (host GPU gate), a GPU must be available (never silently skip!).
         let require_gpu = std::env::var("JOLTEON_REQUIRE_GPU")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let ctx = match GpuContext::new() {
-            Ok(c) => c,
+        match GpuContext::new() {
+            Ok(c) => Some(c),
             Err(e) => {
                 if require_gpu {
-                    panic!("JOLTEON_REQUIRE_GPU=1 set, but Metal GpuContext::new() failed: {e}");
+                    panic!("JOLTEON_REQUIRE_GPU=1 set, but GpuContext::new() failed: {e}");
                 }
-                return;
+                None
             }
-        };
+        }
+    }
+
+    #[test]
+    fn gpu_surface_program_and_path_optics_affect_rendered_hits() {
+        use jolteon_ir::{shader::op, DenoiseMode, SvmOp};
+        let Some(ctx) = test_gpu_context() else { return };
+        let mut scene = make_test_scene();
+        let material = scene.objects[1].material_override.unwrap() as usize;
+        scene.materials[material] = Material::preset("glass");
+        scene.materials[material].svm = vec![
+            SvmOp { op: op::CONSTANT, a: 0.25f32.to_bits(), b: 0, c: 0 },
+            SvmOp { op: op::SET_BASE, a: 0, b: 0, c: 0 },
+        ];
+        let cfg = RenderConfig { width: 64, height: 64, engine: RenderEngineKind::Path,
+            spp: 16, denoise: DenoiseMode::Off, ..RenderConfig::default() };
+        let render = |scene: &Scene| render_scene_gpu(&ctx, scene, &cfg).unwrap().buffers;
+        let pinhole = render(&scene);
+        let id = scene.objects[1].id;
+        let hit = pinhole.obj_id.iter().position(|oid| *oid == id).unwrap();
+        assert_eq!(pinhole.albedo[hit], Vec3::splat(0.25));
+        // Keep the RNG consumption identical on either side of each comparison.
+        scene.camera.f_stop = 0.5;
+        scene.camera.focus_distance = 0.2;
+        let near_focus = render(&scene);
+        scene.camera.aperture_blades = 3;
+        let triangular = render(&scene);
+        assert_ne!(near_focus.beauty, triangular.beauty, "blade count must affect defocus");
+        scene.camera.aperture_rotation = 0.5;
+        assert_ne!(triangular.beauty, render(&scene).beauty, "blade rotation must rotate bokeh");
+        scene.camera.aperture_blades = 0;
+        scene.camera.focus_distance = 3.0;
+        let far_focus = render(&scene);
+        assert_ne!(near_focus.obj_id, far_focus.obj_id, "focus must move primary rays");
+        scene.camera.f_stop = 0.0;
+        assert_eq!(pinhole.beauty, render(&scene).beauty, "pinhole ignores focus");
+        scene.materials[material].pbr.transmission_dispersion = 1e-8;
+        let weak = render(&scene);
+        assert_eq!(pinhole.beauty, weak.beauty, "equal RGB indices reproduce ordinary glass");
+        scene.materials[material].pbr.transmission_dispersion = 4.0;
+        let strong = render(&scene);
+        assert_eq!(strong.obj_id, weak.obj_id, "dispersion preserves primary visibility");
+        assert!(weak.beauty.iter().zip(strong.beauty).any(|(a, b)| (*a - b).abs().max_elem() > 0.02),
+            "dispersion strength must affect refracted radiance");
+    }
+
+    #[test]
+    fn gpu_scene_packing_and_render_parity() {
+        let scene = make_test_scene();
+        let env = BakedEnv::build(&scene.env);
+        let plan = upload::plan_instanced_scene(&scene, false, 0);
+        assert_eq!(plan.meshes.len(), scene.meshes.len());
+        assert_eq!(plan.gpu_instances.len(), scene.objects.len());
+        let packed = upload::pack_scene_non_geometry_only(
+            &scene,
+            &env,
+            plan.has_transmissive,
+            plan.has_alpha_mask,
+        );
+        assert_eq!(packed.materials.len(), scene.materials.len());
+        assert!(!packed.env_pixels.is_empty());
+
+        let Some(ctx) = test_gpu_context() else { return };
 
         let mut cfg = RenderConfig::default();
         cfg.width = 128;
         cfg.height = 128;
         cfg.engine = RenderEngineKind::Realtime;
-        let rt_out = render_scene_gpu(&ctx, &scene, &cfg).expect("Metal RT render");
-        assert!(rt_out.audit.strict_pass, "Metal RT strict failed: {:?}", rt_out.audit.failures);
+        let rt_out = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU realtime render");
+        assert!(rt_out.audit.strict_pass, "GPU realtime strict failed: {:?}", rt_out.audit.failures);
 
         cfg.engine = RenderEngineKind::Path;
         cfg.spp = 16;
-        let pt_out = render_scene_gpu(&ctx, &scene, &cfg).expect("Metal PT render");
-        assert!(pt_out.audit.strict_pass, "Metal PT strict failed: {:?}", pt_out.audit.failures);
+        let pt_out = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU path render");
+        assert!(pt_out.audit.strict_pass, "GPU path strict failed: {:?}", pt_out.audit.failures);
 
-        // CPU <-> Metal GPU pixel parity measurement (mean sRGB L1)
+        // CPU <-> GPU GPU pixel parity measurement (mean sRGB L1)
         let cpu_pt = jolteon_cpu::render_scene(&scene, &cfg);
         let mut l1_sum = 0.0f64;
         let px_n = (cfg.width * cfg.height) as usize;
@@ -1179,10 +1636,69 @@ mod tests {
             }
         }
         let mean_l1 = l1_sum / (px_n * 3) as f64;
-        eprintln!("CPU <-> Metal PT parity (128x128, 16spp): mean_L1={mean_l1:.4}");
+        eprintln!("CPU <-> GPU PT parity (128x128, 16spp): mean_L1={mean_l1:.4}");
         assert!(
             mean_l1 < 0.12,
-            "CPU vs Metal PT diverged severely: mean_L1={mean_l1:.4}"
+            "CPU vs GPU PT diverged severely: mean_L1={mean_l1:.4}"
         );
+    }
+
+    #[test]
+    fn gpu_two_level_instancing_shares_blas_with_distinct_transforms_and_materials() {
+        use jolteon_ir::{Mat4, OpenPbrParams};
+        let mut scene = make_test_scene();
+        let red = scene.materials.len() as u32;
+        scene.materials.push(Material::from_pbr(
+            "red",
+            OpenPbrParams { base_color: [0.85, 0.12, 0.10], specular_roughness: 0.35, ..OpenPbrParams::default() },
+        ));
+        let blue = scene.materials.len() as u32;
+        scene.materials.push(Material::from_pbr(
+            "blue",
+            OpenPbrParams { base_color: [0.10, 0.20, 0.85], specular_roughness: 0.35, ..OpenPbrParams::default() },
+        ));
+
+        // Reuse sphere mesh (mesh_idx = 1) for two distinct transformed instances with different materials.
+        let mut left = scene.objects[1].clone();
+        left.id = 101;
+        left.name = "sphere_left".into();
+        left.set_transform(Mat4::from_translation(Vec3::new(-0.9, 0.0, 0.7)));
+        left.material_override = Some(red);
+
+        let mut right = scene.objects[1].clone();
+        right.id = 102;
+        right.name = "sphere_right".into();
+        right.set_transform(Mat4::from_translation(Vec3::new(0.9, 0.0, 0.7)));
+        right.material_override = Some(blue);
+
+        scene.objects.truncate(1); // keep floor (mesh 0)
+        scene.objects.push(left);
+        scene.objects.push(right);
+        let b = scene.hero_bounds(false, 0);
+        scene.camera.frame_aabb(b, 0.72, 32.0, 22.0, 1.0);
+
+        let plan = upload::plan_instanced_scene(&scene, false, 0);
+        assert_eq!(plan.meshes.len(), 2, "2 unique meshes (floor + 1 shared sphere BLAS)");
+        assert_eq!(plan.tlas_instances.len(), 3, "3 TLAS instances (floor + 2 spheres)");
+        assert_eq!(plan.tlas_instances[1].blas_index, plan.tlas_instances[2].blas_index);
+
+        let Some(ctx) = test_gpu_context() else { return };
+        for engine in [RenderEngineKind::Realtime, RenderEngineKind::Path] {
+            let cfg = RenderConfig {
+                width: 96,
+                height: 96,
+                engine,
+                spp: 4,
+                denoise: jolteon_ir::DenoiseMode::Off,
+                ..RenderConfig::default()
+            };
+            let out = render_scene_gpu(&ctx, &scene, &cfg).expect("instanced GPU render");
+            let left_px = out.buffers.obj_id.iter().position(|&id| id == 101).expect("left instance visible");
+            let right_px = out.buffers.obj_id.iter().position(|&id| id == 102).expect("right instance visible");
+            let left_alb = out.buffers.albedo[left_px];
+            let right_alb = out.buffers.albedo[right_px];
+            assert!(left_alb.x > 0.7 && left_alb.z < 0.2, "left instance must be red, got {left_alb:?}");
+            assert!(right_alb.z > 0.7 && right_alb.x < 0.2, "right instance must be blue, got {right_alb:?}");
+        }
     }
 }

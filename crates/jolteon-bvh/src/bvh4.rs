@@ -293,6 +293,11 @@ impl SceneBvh {
         } else {
             Vec::with_capacity(if est_tris > 200_000 { est_tris } else { est_tris + est_tris / 8 })
         };
+        let mut large_bounds: Vec<Aabb> = if large_scene {
+            Vec::with_capacity(est_tris)
+        } else {
+            Vec::new()
+        };
         let mut scene_bounds = Aabb::EMPTY;
 
         for (obj_idx, obj) in scene.objects.iter().enumerate() {
@@ -330,7 +335,9 @@ impl SceneBvh {
                 let mut b = Aabb::EMPTY;
                 b.grow_point(p0); b.grow_point(p1); b.grow_point(p2);
                 scene_bounds.grow_aabb(b);
-                if !large_scene {
+                if large_scene {
+                    large_bounds.push(b);
+                } else {
                     refs.push(PrimRef { bounds: b, prim_id });
                 }
             }
@@ -348,11 +355,11 @@ impl SceneBvh {
         }
 
         let (pre_split_added, root2, bvh2_nodes, leaf_prims) = if large_scene {
-            // Memory-frugal >500K-tri builder: partitions a single `Vec<u32>` (8.8 MB for 2.2M tris)
-            // in-place with ZERO 62 MB `PrimRef` array and ZERO duplicate `leaf_prims`!
+            // Parallel in-place >500K-tri builder: partitions `prim_ids` directly with precomputed
+            // triangle AABBs (zero redundant per-level vertex transforms and zero `leaf_prims` copy).
             let mut prim_ids: Vec<u32> = (0..tris.len() as u32).collect();
-            let mut bvh2_nodes = Vec::with_capacity(tris.len() / 5 + 16);
-            let r = build_bvh2_indexed(&mut prim_ids, 0, scene, &tris, &mut bvh2_nodes, 16);
+            let (r, bvh2_nodes) = build_bvh2_indexed_par(&mut prim_ids, 0, &large_bounds, 0, 16);
+            drop(large_bounds);
             (0usize, r, bvh2_nodes, prim_ids)
         } else {
             let ps = if tris.len() <= 200_000 {
@@ -690,32 +697,61 @@ fn build_bvh2_par(refs: &mut [PrimRef], depth: u32, leaf_max: usize) -> (u32, Ve
     }
 }
 
-/// Zero-`PrimRef` in-place BVH2 builder for >500K-tri scenes: partitions `prim_ids` directly
-/// (8.8 MB for 2.2M tris vs 62 MB `PrimRef` + 8.8 MB `leaf_prims`) using 16-bin SAH on the longest centroid axis.
-fn build_bvh2_indexed(
+/// Parallel in-place BVH2 builder for >500K-tri scenes using precomputed triangle AABBs.
+fn build_bvh2_indexed_par(
     prim_ids: &mut [u32],
     base_off: u32,
-    scene: &Scene,
-    tris: &[WorldTri],
-    nodes: &mut Vec<Bvh2Node>,
+    prim_bounds: &[Aabb],
+    depth: u32,
     leaf_max: usize,
-) -> u32 {
+) -> (u32, Vec<Bvh2Node>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = depth;
+        let mut nodes = Vec::with_capacity(prim_ids.len() / (leaf_max / 2).max(1) + 16);
+        let r = build_bvh2_indexed(prim_ids, base_off, prim_bounds, &mut nodes, leaf_max);
+        return (r, nodes);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if depth >= 3 || prim_ids.len() < 32_768 {
+            let mut nodes = Vec::with_capacity(prim_ids.len() / (leaf_max / 2).max(1) + 16);
+            let r = build_bvh2_indexed(prim_ids, base_off, prim_bounds, &mut nodes, leaf_max);
+            return (r, nodes);
+        }
+
+        let (bounds, mid) = partition_indexed_sah(prim_ids, prim_bounds);
+        let (left_slice, right_slice) = prim_ids.split_at_mut(mid);
+        let ((l_root, mut l_nodes), (r_root, r_nodes)) = std::thread::scope(|s| {
+            let h_r = s.spawn(|| {
+                build_bvh2_indexed_par(right_slice, base_off + mid as u32, prim_bounds, depth + 1, leaf_max)
+            });
+            let l_res = build_bvh2_indexed_par(left_slice, base_off, prim_bounds, depth + 1, leaf_max);
+            (l_res, h_r.join().expect("indexed BVH worker panicked"))
+        });
+
+        let r_node_off = l_nodes.len() as u32;
+        l_nodes.reserve(r_nodes.len() + 1);
+        for mut n in r_nodes {
+            if !n.is_leaf() {
+                n.left_or_offset += r_node_off;
+                n.right_or_count += r_node_off;
+            }
+            l_nodes.push(n);
+        }
+        let root_idx = l_nodes.len() as u32;
+        l_nodes.push(Bvh2Node::new_internal(bounds, l_root, r_root + r_node_off));
+        (root_idx, l_nodes)
+    }
+}
+
+fn partition_indexed_sah(prim_ids: &mut [u32], prim_bounds: &[Aabb]) -> (Aabb, usize) {
     let mut bounds = Aabb::EMPTY;
     let mut cbounds = Aabb::EMPTY;
     for &pid in prim_ids.iter() {
-        let (p0, p1, p2) = tris[pid as usize].positions(scene);
-        let b = Aabb {
-            min: p0.min(p1).min(p2),
-            max: p0.max(p1).max(p2),
-        };
+        let b = prim_bounds[pid as usize];
         bounds.grow_aabb(b);
         cbounds.grow_point(b.center());
-    }
-
-    let node_idx = nodes.len() as u32;
-    if prim_ids.len() <= leaf_max {
-        nodes.push(Bvh2Node::new_leaf(bounds, base_off, prim_ids.len() as u32));
-        return node_idx;
     }
 
     let ext = cbounds.extent();
@@ -727,8 +763,7 @@ fn build_bvh2_indexed(
         let mut bin_bounds = [Aabb::EMPTY; NUM_BINS];
         let mut bin_counts = [0u32; NUM_BINS];
         for &pid in prim_ids.iter() {
-            let (p0, p1, p2) = tris[pid as usize].positions(scene);
-            let b = Aabb { min: p0.min(p1).min(p2), max: p0.max(p1).max(p2) };
+            let b = prim_bounds[pid as usize];
             let c = 0.5 * (b.min.axis(axis) + b.max.axis(axis));
             let bi = (((c - cmin) * scale) as usize).min(NUM_BINS - 1);
             bin_bounds[bi].grow_aabb(b);
@@ -764,21 +799,40 @@ fn build_bvh2_indexed(
             let mut i = 0usize;
             let mut j = prim_ids.len();
             while i < j {
-                let (p0, p1, p2) = tris[prim_ids[i] as usize].positions(scene);
-                let mn = p0.axis(axis).min(p1.axis(axis)).min(p2.axis(axis));
-                let mx = p0.axis(axis).max(p1.axis(axis)).max(p2.axis(axis));
-                let bi = (((0.5 * (mn + mx) - cmin) * scale) as usize).min(NUM_BINS - 1);
+                let b = prim_bounds[prim_ids[i] as usize];
+                let c = 0.5 * (b.min.axis(axis) + b.max.axis(axis));
+                let bi = (((c - cmin) * scale) as usize).min(NUM_BINS - 1);
                 if bi < best_split { i += 1; } else { j -= 1; prim_ids.swap(i, j); }
             }
             i
         } else { 0 }
     } else { 0 };
     if mid == 0 || mid == prim_ids.len() { mid = prim_ids.len() / 2; }
+    (bounds, mid)
+}
 
+fn build_bvh2_indexed(
+    prim_ids: &mut [u32],
+    base_off: u32,
+    prim_bounds: &[Aabb],
+    nodes: &mut Vec<Bvh2Node>,
+    leaf_max: usize,
+) -> u32 {
+    let node_idx = nodes.len() as u32;
+    if prim_ids.len() <= leaf_max {
+        let mut bounds = Aabb::EMPTY;
+        for &pid in prim_ids.iter() {
+            bounds.grow_aabb(prim_bounds[pid as usize]);
+        }
+        nodes.push(Bvh2Node::new_leaf(bounds, base_off, prim_ids.len() as u32));
+        return node_idx;
+    }
+
+    let (bounds, mid) = partition_indexed_sah(prim_ids, prim_bounds);
     nodes.push(Bvh2Node::new_internal(bounds, 0, 0));
     let (left_slice, right_slice) = prim_ids.split_at_mut(mid);
-    let l = build_bvh2_indexed(left_slice, base_off, scene, tris, nodes, leaf_max);
-    let r = build_bvh2_indexed(right_slice, base_off + mid as u32, scene, tris, nodes, leaf_max);
+    let l = build_bvh2_indexed(left_slice, base_off, prim_bounds, nodes, leaf_max);
+    let r = build_bvh2_indexed(right_slice, base_off + mid as u32, prim_bounds, nodes, leaf_max);
     nodes[node_idx as usize].left_or_offset = l;
     nodes[node_idx as usize].right_or_count = r;
     node_idx

@@ -2,16 +2,18 @@
 //! Works solo or piped with `forma` / `hullyeah` (`forma ... | jolteon render - --format glb`).
 //! Supports Layer 1 native `.blend` SDNA + Layer 2 `fnv1a`-cached `--eval-blender` bridge.
 
+mod eval_worker;
+
 use jolteon_cpu::encode::{encode_openexr, encode_png_rgba};
 use jolteon_cpu::{render_contact_sheet, render_realtime_step, render_scene, render_scene_with_history, RenderOutput};
 use jolteon_dsl::{gbnf_grammar, spec_text, Session};
 use jolteon_ir::{
-    fnv1a_64, kelvin_to_rgb, DenoiseMode, EnvPreset, Light, RenderConfig, RenderEngineKind,
+    kelvin_to_rgb, DenoiseMode, EnvPreset, Light, RenderConfig, RenderEngineKind,
     Scene, ToneMapper, Vec3,
 };
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::path::Path;
+use std::process::ExitCode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackendPref {
@@ -21,11 +23,14 @@ enum BackendPref {
 }
 
 impl BackendPref {
-    fn parse(s: &str) -> Self {
+    fn parse(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
-            "gpu" | "metal" => Self::Gpu,
-            "cpu" => Self::Cpu,
-            _ => Self::Auto,
+            "gpu" => Ok(Self::Gpu),
+            "metal" if cfg!(target_os = "macos") => Ok(Self::Gpu),
+            "vulkan" if cfg!(any(target_os = "windows", target_os = "linux")) => Ok(Self::Gpu),
+            "cpu" => Ok(Self::Cpu),
+            "auto" => Ok(Self::Auto),
+            _ => Err(format!("unavailable backend '{s}' on this platform (choose auto, cpu, or gpu)")),
         }
     }
 
@@ -37,40 +42,65 @@ impl BackendPref {
     }
 }
 
-fn dispatch_render_scene(scene: &Scene, cfg: &RenderConfig, backend: BackendPref) -> Result<RenderOutput, String> {
-    match backend {
-        BackendPref::Cpu => Ok(render_scene(scene, cfg)),
-        BackendPref::Gpu => {
-            #[cfg(feature = "gpu")]
-            {
-                let ctx = jolteon_gpu::GpuContext::new()?;
-                jolteon_gpu::render_scene_gpu(&ctx, scene, cfg)
-            }
-            #[cfg(not(feature = "gpu"))]
-            {
-                Err("GPU backend not enabled in this binary. Rebuild with `cargo build --release --features gpu --bin jolteon`.".into())
-            }
+enum FrameRenderer {
+    Cpu,
+    #[cfg(feature = "gpu")]
+    Gpu { context: jolteon_gpu::GpuContext, preference: BackendPref },
+}
+
+impl FrameRenderer {
+    fn open(preference: BackendPref) -> Result<Self, String> {
+        if preference == BackendPref::Cpu {
+            return Ok(Self::Cpu);
         }
-        BackendPref::Auto => {
-            #[cfg(feature = "gpu")]
-            {
-                match jolteon_gpu::GpuContext::new() {
-                    Ok(ctx) => match jolteon_gpu::render_scene_gpu(&ctx, scene, cfg) {
-                        Ok(out) => Ok(out),
-                        Err(e) => {
-                            eprintln!("WARN [gpu]: {e}; falling back to Tier 1 CPU");
-                            Ok(render_scene(scene, cfg))
-                        }
-                    },
-                    Err(_) => Ok(render_scene(scene, cfg)),
-                }
-            }
-            #[cfg(not(feature = "gpu"))]
-            {
-                Ok(render_scene(scene, cfg))
-            }
+        #[cfg(feature = "gpu")]
+        match jolteon_gpu::GpuContext::new() {
+            Ok(context) => Ok(Self::Gpu { context, preference }),
+            Err(_) if preference == BackendPref::Auto => Ok(Self::Cpu),
+            Err(error) => Err(error),
+        }
+        #[cfg(not(feature = "gpu"))]
+        match preference {
+            BackendPref::Gpu => Err("GPU backend requires a build with --features gpu".into()),
+            _ => Ok(Self::Cpu),
         }
     }
+
+    fn render(&self, scene: &Scene, cfg: &RenderConfig) -> Result<RenderOutput, String> {
+        match self {
+            Self::Cpu => Ok(render_scene(scene, cfg)),
+            #[cfg(feature = "gpu")]
+            Self::Gpu { context, preference } => match jolteon_gpu::render_scene_gpu(context, scene, cfg) {
+                Err(error) if *preference == BackendPref::Auto => {
+                    eprintln!("WARN [gpu]: {error}; falling back to Tier 1 CPU");
+                    Ok(render_scene(scene, cfg))
+                }
+                result => result,
+            },
+        }
+    }
+}
+
+fn dispatch_render_scene(scene: &Scene, cfg: &RenderConfig, backend: BackendPref) -> Result<RenderOutput, String> {
+    FrameRenderer::open(backend)?.render(scene, cfg)
+}
+
+fn dispatch_contact_sheet(scene: &Scene, cfg: &RenderConfig, kind: &str, backend: BackendPref) -> Result<Vec<u8>, String> {
+    #[cfg(feature = "gpu")]
+    if backend != BackendPref::Cpu {
+        let result = jolteon_gpu::GpuContext::new().and_then(|ctx| {
+            jolteon_cpu::render_contact_sheet_with(scene, cfg, kind, |view, tile| {
+                jolteon_gpu::render_scene_gpu(&ctx, view, tile).map(|image| image.rgba8)
+            })
+        });
+        match result {
+            Err(e) if backend == BackendPref::Auto => eprintln!("WARN [gpu]: {e}; rendering sheet on CPU"),
+            result => return result,
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    if backend == BackendPref::Gpu { return Err("GPU backend requires --features gpu".into()); }
+    render_contact_sheet(scene, cfg, kind)
 }
 
 fn main() -> ExitCode {
@@ -91,6 +121,7 @@ fn main() -> ExitCode {
         }
         "render" => cmd_render(&args[1..]),
         "eval" => cmd_eval(&args[1..]),
+        "eval-worker" => eval_worker::run(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         other => {
             eprintln!("ERR: unknown command '{other}'. Run `jolteon --help`.");
@@ -106,12 +137,16 @@ Usage:
   jolteon spec [--gbnf]
   jolteon render <file.glb|obj|stl|usda|blend|-> [options]
   jolteon eval [script.jolt] [options]
+  jolteon eval-worker [--backend auto|cpu|gpu] [--no-strict]
+    Keep the device open for independent PNG renders. After READY + NUL, send
+    UTF-8 script and output paths, each terminated by NUL. Each reply is
+    OK or ERR, a newline, the render summary or error, and NUL. Close stdin to exit.
   jolteon inspect <file.glb|...> [--probe u,v]
 
 Render options:
   --mode realtime|fast|pt  Engine mode (realtime = 3-cascade CSM + SIMD V-Buffer + GTAO + TAA/FXAA;
                            fast = EEVEE-Lite PCSS+LTC+SSILVB+SSR; pt = Cycles-Lite path tracer)
-  --backend auto|cpu|gpu   Compute backend (Tier 2 Apple Metal GPU requires `--features gpu`)
+  --backend auto|cpu|gpu   Compute backend (Metal on macOS, Vulkan on Windows/Linux, requires `--features gpu`)
   --res WxH                Resolution (default: 512x512)
   --spp N                  Path tracer samples per pixel (default: 16)
   --taa N                  Real-Time mode Halton-jittered TAA accumulation frames (default: 1 = FXAA)
@@ -120,12 +155,15 @@ Render options:
   --sharpen FLOAT          Real-Time Contrast-Adaptive Sharpening 0.0..1.0 (CAS, default: 0.35)
   --no-fxaa                Disable FXAA 3.11 in Real-Time mode
   --turntable-bench N      Benchmark N consecutive Real-Time orbit frames (reusing BVH/IBL + TAA)
-  --tone agx|agx_punchy|pbr_neutral|aces|standard  Tone mapper (default: agx)
+  --tone agx|agx_punchy|pbr_neutral|aces|filmic|standard  Tone mapper (default: agx)
   --denoise atrous|fast|off  Zero-ML À-Trous denoiser (default: atrous)
   --env PRESET|path.hdr    studio_soft|studio_3point|product_dark_rim|arch_overcast|clear_day_sky|golden_hour_sky|sky or Radiance .hdr
   --env-rot DEG            Environment HDRI azimuth rotation in degrees (default: 0.0)
   --env-ev FLOAT           Environment HDRI exposure EV offset (default: 0.0)
   --ev FLOAT               Exposure EV offset (default: 0.0)
+  --lens MM                Perspective lens focal length (36 mm sensor)
+  --fstop N                Path-traced aperture (0 = pinhole)
+  --focus M                Axial focus distance in meters
   --az DEG --el DEG        Camera orbit azimuth / elevation (default: 32, 22)
   --fill FLOAT             Hero framing fill factor (default: 0.72)
   --format glb|obj|stl|usda  Format when reading from stdin `-`
@@ -154,13 +192,16 @@ fn cmd_render(args: &[String]) -> ExitCode {
     let mut out_exr: Option<String> = None;
     let mut sheet_kind: Option<String> = None;
     let mut stdin_fmt = "glb".to_string();
-    let mut env_name = "studio_soft".to_string();
+    let mut env_name = String::new();
     let mut env_rot = 0.0f32;
     let mut env_ev = 0.0f32;
     let mut az = 32.0f32;
     let mut el = 22.0f32;
     let mut fill = 0.72f32;
+    let (mut lens, mut fstop, mut focus) = (None, None, None);
     let mut user_framed = false;
+    let mut tone_override = None;
+    let mut exposure_override = None;
     let mut eval_blender = false;
     let mut add_key_light = true;
     let mut turntable_bench: u32 = 0;
@@ -171,7 +212,10 @@ fn cmd_render(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--backend" if i + 1 < args.len() => {
                 i += 1;
-                backend = BackendPref::parse(&args[i]);
+                backend = match BackendPref::parse(&args[i]) {
+                    Ok(pref) => pref,
+                    Err(e) => { eprintln!("ERR: {e}"); return ExitCode::from(2); }
+                };
             }
             "--mode" | "--engine" if i + 1 < args.len() => {
                 i += 1;
@@ -196,7 +240,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
             "--turntable-bench" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { turntable_bench = v; } }
             "--tone" if i + 1 < args.len() => {
                 i += 1;
-                if let Some(t) = ToneMapper::from_str_opt(&args[i]) { cfg.tonemap = t; }
+                tone_override = ToneMapper::from_str_opt(&args[i]);
             }
             "--denoise" if i + 1 < args.len() => {
                 i += 1;
@@ -209,10 +253,23 @@ fn cmd_render(args: &[String]) -> ExitCode {
             "--env" if i + 1 < args.len() => { i += 1; env_name = args[i].clone(); }
             "--env-rot" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { env_rot = v; } }
             "--env-ev" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { env_ev = v; } }
-            "--ev" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { cfg.exposure_ev = v; } }
+            "--ev" if i + 1 < args.len() => { i += 1; exposure_override = args[i].parse().ok(); }
             "--az" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { az = v; user_framed = true; } }
             "--el" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { el = v; user_framed = true; } }
             "--fill" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { fill = v; user_framed = true; } }
+            option @ ("--lens" | "--fstop" | "--focus") => {
+                let Some(value) = args.get(i + 1).and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite())
+                    else { eprintln!("ERR: {option} requires a finite number"); return ExitCode::from(2) };
+                if value < 0.0 || (option != "--fstop" && value == 0.0) {
+                    eprintln!("ERR: invalid {option} value {value}"); return ExitCode::from(2);
+                }
+                match option {
+                    "--lens" => lens = Some(value),
+                    "--fstop" => fstop = Some(value),
+                    _ => focus = Some(value),
+                }
+                i += 1;
+            }
             "--auto-frame" => user_framed = true,
             "--format" if i + 1 < args.len() => { i += 1; stdin_fmt = args[i].clone(); }
             "--out" | "-o" if i + 1 < args.len() => { i += 1; out_png = Some(args[i].clone()); }
@@ -237,88 +294,163 @@ fn cmd_render(args: &[String]) -> ExitCode {
     let mut session = Session::new();
     session.config = cfg;
 
-    if input == "-" {
-        let mut buf = Vec::new();
-        if let Err(e) = io::stdin().read_to_end(&mut buf) {
-            eprintln!("ERR: stdin read failed: {e}");
-            return ExitCode::from(1);
+    let load_and_setup = |session: &mut Session| -> Result<(), ExitCode> {
+        if input == "-" {
+            let mut buf = Vec::new();
+            if let Err(e) = io::stdin().read_to_end(&mut buf) {
+                eprintln!("ERR: stdin read failed: {e}");
+                return Err(ExitCode::from(1));
+            }
+            if let Err(e) = session.load_bytes("stdin", &stdin_fmt, &buf) {
+                eprintln!("ERR: {e}");
+                return Err(ExitCode::from(1));
+            }
+        } else {
+            let path = Path::new(input);
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("glb").to_ascii_lowercase();
+            let alias = path.file_stem().and_then(|s| s.to_str()).unwrap_or("hero").to_string();
+            if ext == "blend" && eval_blender {
+                match jolteon_cpu::blender_bridge::load(&mut session.scene, path, &alias) {
+                    Ok(objects) => { session.vars.insert(alias, objects); }
+                    Err(e) => { eprintln!("ERR [eval-blender]: {e}"); return Err(ExitCode::from(1)); }
+                }
+            } else if let Err(e) = session.load_path(&alias, path) {
+                eprintln!("ERR: {e}");
+                return Err(ExitCode::from(1));
+            }
         }
-        if let Err(e) = session.load_bytes("stdin", &stdin_fmt, &buf) {
-            eprintln!("ERR: {e}");
-            return ExitCode::from(1);
+
+        if let Some(tone) = tone_override.or(session.scene.view_transform) {
+            session.config.tonemap = tone;
         }
-    } else {
-        let path = Path::new(input);
-        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("glb").to_ascii_lowercase();
-        let alias = path.file_stem().and_then(|s| s.to_str()).unwrap_or("hero").to_string();
-        if ext == "blend" && eval_blender {
-            match eval_blend_cached(path) {
-                Ok(glb_path) => {
-                    if let Err(e) = session.load_path(&alias, &glb_path) {
-                        eprintln!("ERR: {e}");
-                        return ExitCode::from(1);
+        if let Some(ev) = exposure_override.or(session.scene.exposure_ev) {
+            session.config.exposure_ev = ev;
+        }
+
+        // Configure studio lighting & environment for solo CLI renders (presets or Radiance .hdr)
+        let authored_world = matches!(session.scene.env.preset, EnvPreset::Solid(_));
+        session.scene.env.preset = match env_name.as_str() {
+            "" => session.scene.env.preset.clone(),
+            "studio_3point" => EnvPreset::Studio3Point,
+            "product_dark_rim" => EnvPreset::ProductDarkRim,
+            "arch_overcast" => EnvPreset::ArchOvercast,
+            "clear_day_sky" => EnvPreset::ClearDaySky,
+            "golden_hour_sky" => EnvPreset::GoldenHourSky,
+            "sky" => EnvPreset::PhysicalSky {
+                sun_elevation_deg: 38.0, sun_azimuth_deg: 40.0,
+                air_density: 1.0, dust_density: 1.0, ozone_density: 1.0, altitude_m: 0.0,
+            },
+            other if other.to_ascii_lowercase().ends_with(".hdr") || other.to_ascii_lowercase().ends_with(".pic") => {
+                match std::fs::read(other).and_then(|b| {
+                    jolteon_cpu::env::load_radiance_hdr(other, &b)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                }) {
+                    Ok(tex) => EnvPreset::Hdri(tex),
+                    Err(e) => {
+                        eprintln!("ERR [hdr]: '{other}': {e}");
+                        return Err(ExitCode::from(1));
                     }
                 }
-                Err(e) => { eprintln!("ERR [eval-blender]: {e}"); return ExitCode::from(1); }
             }
-        } else if let Err(e) = session.load_path(&alias, path) {
-            eprintln!("ERR: {e}");
-            return ExitCode::from(1);
-        }
-    }
+            _ => EnvPreset::StudioSoft,
+        };
+        session.scene.env.rotation_deg = env_rot;
+        session.scene.env.exposure_ev = env_ev;
 
-    // Configure studio lighting & environment for solo CLI renders (presets or Radiance .hdr)
-    session.scene.env.preset = match env_name.as_str() {
-        "studio_3point" => EnvPreset::Studio3Point,
-        "product_dark_rim" => EnvPreset::ProductDarkRim,
-        "arch_overcast" => EnvPreset::ArchOvercast,
-        "clear_day_sky" => EnvPreset::ClearDaySky,
-        "golden_hour_sky" => EnvPreset::GoldenHourSky,
-        "sky" => EnvPreset::PhysicalSky {
-            sun_elevation_deg: 38.0, sun_azimuth_deg: 40.0,
-            air_density: 1.0, dust_density: 1.0, ozone_density: 1.0, altitude_m: 0.0,
-        },
-        other if other.to_ascii_lowercase().ends_with(".hdr") || other.to_ascii_lowercase().ends_with(".pic") => {
-            match std::fs::read(other).and_then(|b| {
-                jolteon_cpu::env::load_radiance_hdr(other, &b)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            }) {
-                Ok(tex) => EnvPreset::Hdri(tex),
+        let b = session.scene.hero_bounds(cfg.include_collision_hulls, cfg.lod_level);
+        let aspect = cfg.width as f32 / cfg.height.max(1) as f32;
+        if let Some(mm) = lens { session.scene.camera.set_lens_mm(mm, 36.0, aspect); }
+        if !session.scene.camera_from_asset || user_framed {
+            session.scene.camera.frame_aabb(b, fill, az, el, aspect);
+        }
+
+        if let Some(n) = fstop { session.scene.camera.f_stop = n; }
+        if let Some(m) = focus { session.scene.camera.focus_distance = m; }
+
+        if add_key_light && !authored_world && session.scene.lights.is_empty() && b.is_valid() {
+            let c = b.center();
+            let dist = (b.extent().len() * 2.6).max(3.5);
+            let key_pos = c + Vec3::new(0.62, -0.52, 0.58).normalize() * dist;
+            let rim_pos = c + Vec3::new(-0.55, 0.72, 0.42).normalize() * dist;
+            session.scene.lights.push(Light::area_rect(
+                "key_area", key_pos, c, dist * 0.45, dist * 0.32, kelvin_to_rgb(5600.0), dist * dist * 16.0,
+            ));
+            session.scene.lights.push(Light::area_rect(
+                "rim_area", rim_pos, c, dist * 0.30, dist * 0.55, kelvin_to_rgb(7400.0), dist * dist * 10.0,
+            ));
+        }
+        Ok(())
+    };
+
+    // Overlap GPU device + shader library initialization with scene loading & texture decoding.
+    #[cfg(feature = "gpu")]
+    if backend != BackendPref::Cpu && turntable_bench == 0 && sheet_kind.is_none() {
+        return std::thread::scope(|scope| {
+            let (job, incoming) = std::sync::mpsc::sync_channel::<(Scene, RenderConfig)>(1);
+            let (reply, output) = std::sync::mpsc::sync_channel(1);
+            scope.spawn(move || {
+                let renderer = FrameRenderer::open(backend);
+                if let Ok((scene, cfg)) = incoming.recv() {
+                    let result = renderer
+                        .as_ref()
+                        .map_err(Clone::clone)
+                        .and_then(|r| r.render(&scene, &cfg));
+                    let _ = reply.send(result);
+                }
+            });
+            if let Err(code) = load_and_setup(&mut session) {
+                drop(job);
+                return code;
+            }
+            if job.send((session.scene.clone(), session.config)).is_err() {
+                eprintln!("ERR [gpu]: renderer worker terminated unexpectedly");
+                return ExitCode::from(1);
+            }
+            drop(job);
+            let out = match output.recv() {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) => {
+                    eprintln!("ERR [gpu]: {e}");
+                    return ExitCode::from(1);
+                }
                 Err(e) => {
-                    eprintln!("ERR [hdr]: '{other}': {e}");
+                    eprintln!("ERR [gpu]: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            print!("{}", out.summary);
+            if let Some(ref p) = out_png {
+                let png = encode_png_rgba(session.config.width, session.config.height, &out.rgba8);
+                if let Err(e) = std::fs::write(p, png) {
+                    eprintln!("ERR: write '{p}': {e}");
                     return ExitCode::from(1);
                 }
             }
-        }
-        _ => EnvPreset::StudioSoft,
-    };
-    session.scene.env.rotation_deg = env_rot;
-    session.scene.env.exposure_ev = env_ev;
+            if let Some(ref p) = out_exr {
+                let exr = encode_openexr(&out.buffers, &session.scene);
+                if let Err(e) = std::fs::write(p, exr) {
+                    eprintln!("ERR: write '{p}': {e}");
+                    return ExitCode::from(1);
+                }
+            }
+            if cfg.strict && !out.audit.strict_pass {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        });
+    }
 
+    if let Err(code) = load_and_setup(&mut session) {
+        return code;
+    }
     let b = session.scene.hero_bounds(cfg.include_collision_hulls, cfg.lod_level);
     let aspect = cfg.width as f32 / cfg.height.max(1) as f32;
-    if !session.scene.camera_from_asset || user_framed {
-        session.scene.camera.frame_aabb(b, fill, az, el, aspect);
-    }
-
-    if add_key_light && session.scene.lights.is_empty() && b.is_valid() {
-        let c = b.center();
-        let dist = (b.extent().len() * 2.6).max(3.5);
-        let key_pos = c + Vec3::new(0.62, -0.52, 0.58).normalize() * dist;
-        let rim_pos = c + Vec3::new(-0.55, 0.72, 0.42).normalize() * dist;
-        session.scene.lights.push(Light::area_rect(
-            "key_area", key_pos, c, dist * 0.45, dist * 0.32, kelvin_to_rgb(5600.0), dist * dist * 16.0,
-        ));
-        session.scene.lights.push(Light::area_rect(
-            "rim_area", rim_pos, c, dist * 0.30, dist * 0.55, kelvin_to_rgb(7400.0), dist * dist * 10.0,
-        ));
-    }
 
     if turntable_bench > 0 {
         use jolteon_bvh::SceneBvh;
         use jolteon_cpu::env::BakedEnv;
         use jolteon_cpu::realtime::TemporalHistory;
-        let bvh = SceneBvh::build(&session.scene, session.config.include_collision_hulls, session.config.lod_level);
         let env = BakedEnv::build(&session.scene.env);
 
         #[cfg(feature = "gpu")]
@@ -326,7 +458,13 @@ fn cmd_render(args: &[String]) -> ExitCode {
             match jolteon_gpu::GpuContext::new() {
                 Ok(ctx) => {
                     let t_up = std::time::Instant::now();
-                    let gpu_scene = match jolteon_gpu::GpuUploadedScene::upload(&ctx, &session.scene, &bvh, &env) {
+                    let gpu_scene = match jolteon_gpu::GpuUploadedScene::upload_scene(
+                        &ctx,
+                        &session.scene,
+                        &env,
+                        session.config.include_collision_hulls,
+                        session.config.lod_level,
+                    ) {
                         Ok(s) => s,
                         Err(e) => { eprintln!("ERR [gpu]: {e}"); return ExitCode::from(1); }
                     };
@@ -354,8 +492,8 @@ fn cmd_render(args: &[String]) -> ExitCode {
                     let mean: f64 = frame_ms.iter().sum::<f64>() / frame_ms.len().max(1) as f64;
                     let p95 = frame_ms[((frame_ms.len() - 1) as f64 * 0.95) as usize];
                     println!(
-                        "GPU_RT_TURNTABLE [metal:{}] {}x{} frames={} upload={:.1}ms scale={:.2} cas={:.2} | mean={:.2}ms ({:.1} FPS) p95={:.2}ms ({:.1} FPS)",
-                        ctx.device_name(), session.config.width, session.config.height, turntable_bench, upload_ms,
+                        "GPU_RT_TURNTABLE [{}:{}] {}x{} frames={} upload={:.1}ms scale={:.2} cas={:.2} | mean={:.2}ms ({:.1} FPS) p95={:.2}ms ({:.1} FPS)",
+                        jolteon_gpu::BACKEND_NAME, ctx.device_name(), session.config.width, session.config.height, turntable_bench, upload_ms,
                         session.config.rt_render_scale, session.config.rt_sharpen,
                         mean, 1000.0 / mean.max(1e-4), p95, 1000.0 / p95.max(1e-4)
                     );
@@ -377,6 +515,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
 
+        let bvh = SceneBvh::build(&session.scene, session.config.include_collision_hulls, session.config.lod_level);
         let mut hist = TemporalHistory::new();
         let mut frame_ms = Vec::with_capacity(turntable_bench as usize);
         let mut last_rgba = Vec::new();
@@ -447,7 +586,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
 
     if let Some(ref p) = out_png {
         let png = if let Some(ref sk) = sheet_kind {
-            match render_contact_sheet(&session.scene, &session.config, sk) {
+            match dispatch_contact_sheet(&session.scene, &session.config, sk, backend) {
                 Ok(b) => b,
                 Err(e) => { eprintln!("ERR: contact sheet failed: {e}"); return ExitCode::from(1); }
             }
@@ -485,7 +624,13 @@ fn cmd_eval(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--backend" if i + 1 < args.len() => { i += 1; backend = BackendPref::parse(&args[i]); }
+            "--backend" if i + 1 < args.len() => {
+                i += 1;
+                backend = match BackendPref::parse(&args[i]) {
+                    Ok(pref) => pref,
+                    Err(e) => { eprintln!("ERR: {e}"); return ExitCode::from(2); }
+                };
+            }
             "--strict" => strict = true,
             "--no-strict" => strict = false,
             "--out" | "-o" if i + 1 < args.len() => { i += 1; out_png = Some(args[i].clone()); }
@@ -524,34 +669,56 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             Err(e) => { eprintln!("ERR: {e}"); return ExitCode::from(1); }
         };
         print!("{}", res.summary);
-        return if !res.ok && strict { ExitCode::from(1) } else { ExitCode::SUCCESS };
+        return if !res.rendered || (!res.ok && strict) { ExitCode::from(1) } else { ExitCode::SUCCESS };
     }
 
-    let mut gpu_err: Option<String> = None;
-    let res = session.eval_with(&code, strict, |scene, cfg, hist| {
-        if backend == BackendPref::Cpu {
-            render_scene_with_history(scene, cfg, hist)
-        } else {
-            match dispatch_render_scene(scene, cfg, backend) {
-                Ok(out) => out,
-                Err(e) => {
-                    gpu_err = Some(e);
-                    render_scene_with_history(scene, cfg, hist)
+    // Overlap GPU device + shader library startup with scene loading on all GPU platforms,
+    // and write PNG/EXR outputs while the GPU context tears down.
+    #[cfg(feature = "gpu")]
+    if backend != BackendPref::Cpu {
+        return std::thread::scope(|scope| {
+            let (job, incoming) = std::sync::mpsc::sync_channel::<(Scene, RenderConfig)>(1);
+            let (reply, output) = std::sync::mpsc::sync_channel(1);
+            scope.spawn(move || {
+                let renderer = FrameRenderer::open(backend);
+                if let Ok((scene, cfg)) = incoming.recv() {
+                    let result = renderer.as_ref().map_err(Clone::clone)
+                        .and_then(|renderer| renderer.render(&scene, &cfg));
+                    let _ = reply.send(result);
                 }
-            }
+            });
+            let res = session.try_eval_with(&code, strict, |scene, cfg, _| {
+                job.send((scene.clone(), *cfg)).map_err(|e| format!("ERR [gpu]: {e}"))?;
+                output.recv().map_err(|e| format!("ERR [gpu]: {e}"))?.map_err(|e| format!("ERR [gpu]: {e}"))
+            });
+            drop(job);
+            finish_eval(&mut session, res, strict, out_png.as_deref(), out_exr.as_deref(), sheet_kind.as_deref())
+        });
+    }
+
+    let res = session.try_eval_with(&code, strict, |scene, cfg, hist| {
+        if backend == BackendPref::Cpu {
+            Ok(render_scene_with_history(scene, cfg, hist))
+        } else {
+            dispatch_render_scene(scene, cfg, backend).map_err(|e| format!("ERR [gpu]: {e}"))
         }
     });
-    if let Some(e) = gpu_err {
-        eprintln!("ERR [gpu]: {e}");
+    finish_eval(&mut session, res, strict, out_png.as_deref(), out_exr.as_deref(), sheet_kind.as_deref())
+}
+
+fn finish_eval(session: &mut Session, res: jolteon_dsl::EvalResult, strict: bool,
+               out_png: Option<&str>, out_exr: Option<&str>, sheet_kind: Option<&str>) -> ExitCode {
+    if !res.rendered && res.summary.starts_with("ERR [gpu]:") {
+        eprintln!("{}", res.summary);
         return ExitCode::from(1);
     }
     print!("{}", res.summary);
-    if !res.ok && strict {
+    if !res.rendered || (!res.ok && strict) {
         return ExitCode::from(1);
     }
 
-    if let Some(ref p) = out_png {
-        let png = if let Some(ref sk) = sheet_kind {
+    if let Some(p) = out_png {
+        let png = if let Some(sk) = sheet_kind {
             match session.export_contact_sheet(sk) {
                 Ok(b) => b,
                 Err(e) => { eprintln!("ERR: {e}"); return ExitCode::from(1); }
@@ -564,7 +731,7 @@ fn cmd_eval(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    if let Some(ref p) = out_exr {
+    if let Some(p) = out_exr {
         if let Err(e) = std::fs::write(p, session.export_exr()) {
             eprintln!("ERR: write '{p}': {e}");
             return ExitCode::from(1);
@@ -600,57 +767,4 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
     }
     print!("{}", session.inspect(probe));
     ExitCode::SUCCESS
-}
-
-/// Layer 2 Content-Hashed Evaluated-Depsgraph Bridge (`--eval-blender`):
-/// Invokes Blender ONCE with `--background --factory-startup` (zero EGL/EEVEE compile!) to evaluate
-/// modifiers/GeoNodes/rigs into `.jolteon_cache/<hash>.glb`, then serves cache hits in <5 ms.
-fn eval_blend_cached(blend_path: &Path) -> Result<PathBuf, String> {
-    let raw = std::fs::read(blend_path).map_err(|e| format!("read blend: {e}"))?;
-    let mut salted = Vec::with_capacity(raw.len() + 16);
-    salted.extend_from_slice(b"jolteon_eval_v2:");
-    salted.extend_from_slice(&raw);
-    let hash = fnv1a_64(&salted);
-    let cache_dir = PathBuf::from(".jolteon_cache");
-    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("mkdir cache: {e}"))?;
-    let cached_glb = cache_dir.join(format!("{hash:016x}.glb"));
-    if cached_glb.exists() {
-        return Ok(cached_glb);
-    }
-
-    let blender_bin = find_blender_binary().ok_or(
-        "Blender executable not found (checked PATH and /Applications/Blender.app)",
-    )?;
-    let out_str = cached_glb.to_string_lossy().replace('\\', "/");
-    // Export ONLY visible & renderable objects plus the active scene camera & lights (skips hidden asset libraries!)
-    let py = format!(
-        "import bpy; sc=bpy.context.scene; active_cam=sc.camera; \
-[o.hide_set(True) for o in sc.objects if o.type=='CAMERA' and o!=active_cam]; \
-bpy.ops.export_scene.gltf(filepath='{out_str}', export_format='GLB', use_visible=True, use_renderable=True, export_apply=True, export_cameras=True, export_lights=True)"
-    );
-    let status = Command::new(&blender_bin)
-        .arg("--background")
-        .arg("--factory-startup")
-        .arg(blend_path)
-        .arg("--python-expr")
-        .arg(&py)
-        .status()
-        .map_err(|e| format!("spawn blender: {e}"))?;
-    if !status.success() || !cached_glb.exists() {
-        return Err("Blender depsgraph export failed".into());
-    }
-    Ok(cached_glb)
-}
-
-fn find_blender_binary() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("BLENDER_BIN") {
-        let pb = PathBuf::from(p);
-        if pb.exists() { return Some(pb); }
-    }
-    let mac = PathBuf::from("/Applications/Blender.app/Contents/MacOS/Blender");
-    if mac.exists() { return Some(mac); }
-    if Command::new("blender").arg("--version").output().is_ok() {
-        return Some(PathBuf::from("blender"));
-    }
-    None
 }

@@ -131,6 +131,9 @@ pub fn load_blend_sdna(scene: &mut Scene, raw_bytes: &[u8], alias: &str) -> Resu
         blocks.push(BBlock { code, sdna_nr, old_ptr, nr, data: payload });
     }
 
+    if blocks.iter().any(|b| matches!(&b.code, b"MA\0\0" | b"CA\0\0")) {
+        return Err("blend: material or camera datablocks require Blender evaluation. Open the .blend by path with Blender installed, or load its evaluated GLB in WASM".into());
+    }
     let dna = parse_sdna(dna_bytes.ok_or("blend: missing DNA1 schema block")?, ptr_size)?;
     let ptr_map: HashMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.old_ptr, i)).collect();
 

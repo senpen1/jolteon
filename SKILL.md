@@ -35,10 +35,16 @@ Exposed tools:
 - `tx` — Instant O(1) copy-on-write snapshot control: `checkpoint`, `rollback`, `undo`, `reset`.
 - `export` — Render and save `.png` beauty passes, contact sheets (`4view`, `turn6`), or linear multi-AOV + Cryptomatte `.exr`.
 
+An MCP eval commits its preload and script together. If setup fails, retry the corrected call in the same session. Choose either `load_path` or an inline `import` for each source file in that call.
+
+Use `eval` with `script_path="lights.jolt"` to read a lighting rig directly from the working directory. Optional inline `code` runs first, so import and frame the asset there. The complete setup is one undo step.
+
+For animated stills, import the model and set the lights at rest. Save that scene once with `tx({"action":"checkpoint","tag":"rest"})`. On **every** still, call `eval` with `"from_checkpoint":"rest"` and `"strict":true`. In its `code`, frame the camera first, then apply the sampled pose and render. Export the PNG after a successful eval. This sequence also applies to frame 0, repeated frames, and a camera-only change. Object rotations and translations accumulate across ordinary eval calls.
+
 ### Option B — CLI (single-shot renders & Unix pipes)
 ```bash
 cargo build --release --bin jolteon                     # Tier 1: pure-Rust CPU (macOS/Linux/Windows)
-cargo build --release --features gpu --bin jolteon      # Tier 2: Apple Metal 3 + MetalSR + MetalRR
+cargo build --release --features gpu --bin jolteon      # Metal on macOS, Vulkan ray queries on Windows/Linux
 
 jolteon spec                                            # Print compact Jolteon-Pipe reference
 jolteon spec --gbnf                                     # Print GBNF grammar for constrained decoding
@@ -81,7 +87,7 @@ Coordinates are **Z-up, meters**. Chain object modifiers with `|`; sum lights/en
 - `studio_cyclorama(size=20, color=(0.14,0.15,0.17), rough=0.85)`
 
 ### Object Modifiers (`|`)
-- `mat("preset_or_name", base=(r,g,b), metallic=, rough=, aniso=, ior=, trans=, coat=, coat_rough=, fuzz=, irid=, emission=)`
+- `mat("preset_or_name", base=(r,g,b), metallic=, rough=, aniso=, ior=, trans=, dispersion=, shader="...", coat=, coat_rough=, fuzz=, irid=, emission=)`
 - `place(x=, y=, z=)` | `ground(z=0)` | `move(x, y, z)` | `rot(rx, ry, rz)` (degrees) | `scale(s)`
 - `shadow_catcher(true|false)` | `hero(true|false)`
 
@@ -119,6 +125,6 @@ jolteon render product.glb --mode fast --env studio_3point --sheet 4view --out p
 # Radiance .hdr IBL + path trace + linear OpenEXR Cryptomatte export
 jolteon render product.glb --mode pt --spp 32 --env studio.hdr --env-rot 45 --tone agx --out beauty.png --exr beauty.exr
 
-# Native .blend SDNA render (add --eval-blender for dynamic modifiers / GeoNodes)
+# Evaluate Blender materials, modifiers and the active camera (uses installed Blender)
 jolteon render scene.blend --mode pt --spp 16 --out scene.png
 ```

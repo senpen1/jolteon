@@ -1,6 +1,6 @@
 # Jolteon
 
-**A ~1 MB pure-Rust, zero-dependency headless Real-Time + EEVEE-Lite + Cycles-Lite 3D renderer built for AI agents — CLI, WASM, MCP server, and opt-in Apple Metal 3 HW-BVH + 7 KB `MetalRR`.**
+**A headless Rust 3D renderer for AI agents with a ~1 MB dependency-free CPU build, CLI, WASM, MCP server, and optional Metal and Vulkan GPU backends.**
 
 <p align="center">
   <img src="assets/01_hero.png" alt="Jolteon — 1 MB Pure-Rust Headless 3D Renderer for AI Agents" width="100%" />
@@ -36,9 +36,23 @@ cd jolteon
 # Tier 1: pure-Rust zero-GPU binary (macOS / Linux / Windows)
 cargo build --release --bin jolteon --bin jolteon-mcp
 
-# Tier 2: opt-in Apple Metal 3 HW-BVH + MetalSR + MetalRR (still 0 external crates)
+# Optional GPU build for Metal on macOS and Vulkan on Windows and Linux
 cargo build --release --features gpu --bin jolteon
 ```
+
+### Vulkan on Windows and Linux
+
+Install the GPU vendor’s Vulkan driver and build the CLI with `--features gpu`. The binary loads Vulkan dynamically and includes the compiled shaders. It uses Vulkan 1.2, `VK_KHR_ray_query`, `VK_KHR_acceleration_structure`, and 8/16-bit shader and storage support. Realtime, fast, and path-traced rendering share the Metal backend’s shading code and neural weights.
+
+```sh
+cargo run --release --features gpu --bin jolteon -- eval examples/studio_showcase_pt.jolt --backend vulkan --out studio.png
+```
+
+`--backend vulkan` requires a compatible device and reports the driver error if initialization fails. `--backend gpu` selects the native GPU API for the current OS. `--backend auto` can fall back to the CPU. The render summary includes the selected device.
+
+For tools that request independent PNGs, start `jolteon eval-worker --backend vulkan` once and send each script and output path over stdin. The worker reuses the Vulkan device and reloads the scene for each request. The first frame pays the device startup cost. [Worker protocol and Colab benchmarks](bench/README.md#reproduce-the-linux-vulkan-comparison)
+
+To exercise the Vulkan tests, set `JOLTEON_REQUIRE_GPU=1` and run `cargo test -p jolteon-gpu`. Headless software-driver tests can additionally set `JOLTEON_VULKAN_ALLOW_SOFTWARE=1` to allow Mesa lavapipe. Shader maintainers can regenerate the embedded SPIR-V with `python3 crates/jolteon-gpu/vulkan/compile.py` and Slang `2026.23.1` on the PATH.
 
 <p align="center">
   <img src="assets/02_pipe_and_oracle.png" alt="6 Lines of Jolteon-Pipe to Verified Metal 3 Render" width="100%" />
@@ -56,9 +70,46 @@ cat part.glb | jolteon render - --format glb --mode fast --sheet 4view --out she
 # Radiance .hdr (RGBE) IBL lighting + OpenEXR 2.0 Cryptomatte export
 jolteon render asset.glb --env studio.hdr --env-rot 45 --mode pt --spp 32 --out beauty.png --exr beauty.exr
 
-# Native .blend SDNA (or Layer 2 content-hashed --eval-blender for modifiers/GeoNodes)
+# Evaluate the saved Blender scene, materials, modifiers, and active camera
 jolteon render asset.blend --mode pt --spp 16 --out asset.png
 ```
+
+### Programmable surfaces and camera optics
+
+Run the [glass and veined ceramic scene](examples/programmable_glass.jolt) with the CPU or Metal path tracer.
+
+```bash
+jolteon eval examples/programmable_glass.jolt --backend gpu --out glass.png
+```
+
+```text
+orb = sphere(0.5) | mat("ceramic", shader="grain=noise(pos*6); base=mix(base,rgb(0.1,0.3,0.8),grain); rough=0.1+grain*0.5")
+```
+
+Use `shader="..."` inline or `shader_file="veined_ceramic.surface"` for a reusable file relative to the scene. WASM takes inline source. The compiler checks expressions once per material. CPU and Metal evaluate them at each surface hit in fast, realtime and path modes.
+
+| Surface language | Available values |
+|---|---|
+| Inputs | World position `pos`, facing shading normal `normal`, transformed texture coordinates `uv` |
+| Read/write properties | Linear RGB `base`, `emission`, and `trans_color`, scalar `rough`, `metallic`, `coat`, `ior`, `dispersion` |
+| Expressions | Named local variables, parentheses, unary minus, `+`, `-`, `*`, `/`, and semicolon-separated assignments |
+| Functions | `rgb`, `x`, `y`, `z`, `mix`, `noise` (3D value noise), `sin`, `cos`, `abs`, `floor`, `fract`, `min`, `max`, `dot`, `length` |
+
+To customize an imported material and reuse its texture maps, use `mat("paint_variant", from="Paint", shader="base=base*0.7")` on the selected objects. The source name must identify one material. Properties start at their texture-resolved material values. Scalars broadcast in vector expressions. Scalar outputs use the first component. Programs can use up to 64 compiled instructions.
+
+For dispersive glass use `mat("glass", ior=1.55, dispersion=0.35)`. Jolteon also imports `KHR_materials_dispersion` from glTF. Zero disables dispersion. The path tracer integrates twelve wavelength bands using the Cauchy IOR curve, D65 color response, and shared lens and lighting samples on paths that encounter dispersive glass. Fast and realtime previews separate RGB environment lookups.
+
+For camera defocus use `camera(lens=60, fstop=1.4, focus=4)`. Lens length is in millimeters and focus is the axial distance in meters. Perspective path tracing samples circular and polygonal apertures on CPU and Metal, including Blender blade rotation and anamorphic ratio. Set `fstop=0` for a pinhole. The asset-render CLI also accepts `--lens`, `--fstop`, and `--focus`. A `frame(...)` operation sets focus to the framed target, so apply manual focus after framing when needed.
+
+### Blender scene materials
+
+Open a saved scene directly with `jolteon render scene.blend --mode pt --out scene.png`, or use `import("scene.blend")` in a .jolt file. With Blender installed, Jolteon evaluates the current scene in a background process, imports material slots and textures, and reads the active camera’s lens, aperture and focus target. Set `BLENDER_BIN` to select the executable. The background process leaves the source file untouched. Self-contained scenes reuse a cached GLB. Scenes referencing external assets are evaluated again on import.
+
+- The importer translates Principled, Diffuse, Glass, Glossy, Transparent and Emission surfaces. Standalone Glossy and Ashikhmin Velvet retain their tint and angular response in path tracing. Shader groups retain their input bindings. Mix Shader and Add Shader reduce to one layered PBR surface, so complex combinations can differ from Cycles.
+- Blender bakes spatial color, roughness, metallic, emission, alpha and bump inputs on evaluated meshes using temporary UVs. Bakes use up to 512 × 512 pixels per input. Collection instances share baked prototype geometry. Linked scalar displacement contributes to the tangent-space normal map. General ray-dependent textures and scattering volumes require a compatible surface.
+- Rectangular panels with transparent fronts and emissive backs can light interiors. Blender evaluates their emission shader over an 8 × 8 directional grid for sampling on CPU and Metal. The render CLI imports supported scene view transforms and exposure, with overrides through `--tone` and `--ev`.
+- Transmission supports uniform Volume Absorption and RGB dispersion from Blender’s Principled dispersion scale and Abbe number or the glTF Material Output group's Dispersion socket. A material custom property named `jolteon_dispersion` also accepts a numeric strength. Put a Jolteon surface program in the string custom property `jolteon_shader` to customize the imported material.
+- The evaluated GLB can be loaded on another machine or in WASM. The native SDNA reader remains available for static geometry-only scenes when Blender is absent. Supported materials approximate Blender through Jolteon’s own lighting and BSDF models.
 
 ---
 
@@ -77,7 +128,7 @@ Every image below is rendered live by `./target/release/jolteon` on Apple M1 Met
 - **Three Engines in One Binary (`realtime`, `fast`, `pt`):**
   - `realtime`: 3-Cascade CSM (`λ=0.75`, Vogel PCF, 15% cross-fade), unified BVH4 / SIMD V-Buffer, half-res GTAO + multi-bounce AO + Specular AO, Halton(2,3) TAA with YCoCg clamp, dynamic `--rt-scale`, FXAA 3.11 + AMD FidelityFX CAS.
   - `fast` (EEVEE-Lite): 64×64 tiled V-Buffer, Reverse-Z PCSS + Bend contact shadows, LTC area lights, MS-GGX + L2 SH/5-mip IBL, half-res SSILVB, and screen-space reflections.
-  - `pt` (Cycles-Lite): 16×16 Morton megakernel, ZSobol + Owen scrambling, Local RIS + MIS, Cycles dual-buffer adaptive sampling, shadow catcher, thin-lens DoF, and `MetalRR` ray reconstruction.
+  - `pt` (Cycles-Lite): 16×16 Morton megakernel, ZSobol + Owen scrambling, Local RIS + MIS, variance-checked CPU adaptive sampling, shadow catcher, thin-lens DoF, and `MetalRR` ray reconstruction.
 - **Physically Verified OpenPBR v1.1.2 & Tone Mapping:** Energy-conserving EON diffuse + Turquin multi-scattering GGX (`0.9839..1.0001` white-furnace), metallic, clearcoat, transmission, microfiber fuzz, anisotropy, alpha-cutout, EaryChow AgX, Khronos PBR Neutral, ACESFitted, and Dual Kawase bloom.
 - **9-Invariant `--strict` Mathematical Render Oracle:** Checks framing, camera clearance, wall clipping, hero occlusion (naming the exact occluder), exposure (`Y_p50`, black %, blown %), NaN/Inf freedom, and convergence — returning `~95` tokens of compact telemetry so AI agents never fly blind.
 - **Universal Asset Interop & Constant-RAM Codecs:** Pure-Rust loaders for `.glb`/`.gltf` (`forma` Z-up & `hullyeah` conventions), `.obj`, `.stl`, `.usda`, Radiance `.hdr` (RGBE), and `.blend` (Layer 1 native SDNA + Layer 2 cached `--eval-blender`), plus `<10 MB` RSS 4K streaming PNG and OpenEXR 2.0 + Cryptomatte v1.2.0.
@@ -86,7 +137,7 @@ Every image below is rendered live by `./target/release/jolteon` on Apple M1 Met
 
 ## `MetalRR` Ray Reconstruction (`7,080 B`)
 
-Opting into `--features gpu` activates Apple Metal 3 hardware ray tracing (`MTLPrimitiveAccelerationStructure`), embedded `MetalSR` (`552 B` super-resolution), and embedded **`MetalRR` (`7,080 B` = `5 × 1,416 B` `fp16` KPCN banks)** — still **0 external Rust crates**.
+On macOS, opting into `--features gpu` activates Apple Metal 3 hardware ray tracing (`MTLPrimitiveAccelerationStructure`), embedded `MetalSR` (`552 B` super-resolution), and embedded **`MetalRR` (`7,080 B` = `5 × 1,416 B` `fp16` KPCN banks)** — still **0 external Rust crates**.
 
 Each pass (`diffuse step=1/2/4` + `specular step=1/2`) runs a dedicated `16→24→12` `half4` MLP predicting 9 spatial kernel logits plus adaptive luminance bandwidth, chroma bandwidth, and geometry edge-stop power. Weights are hot-swappable via `--rr-weights file.bin` and trained end-to-end against unbiased `256 spp` ground truth with bit-exact PyTorch-to-Metal parity (`sRGB L1 = 0.000006`) via [`autoresearch/`](autoresearch/).
 
@@ -109,6 +160,17 @@ Jolteon is designed for low-token, closed-loop agent workflows via **MCP**, **CL
   }
 }
 ```
+
+For Codex workflows that need Jolteon, point the client at the release binary and allow for cold sandbox startup. Marking the server required surfaces an unavailable renderer before an agent starts the task.
+
+```toml
+[mcp_servers.jolteon]
+command = "/absolute/path/to/jolteon-mcp"
+startup_timeout_sec = 90
+required = true
+```
+
+Use `eval({"code":"import(\"animated.glb\")","script_path":"lights.jolt","strict":true})` to apply a lighting file verbatim after importing the asset. Both steps commit together.
 
 - **Agent Skill included:** Drop [`SKILL.md`](SKILL.md) into your agent's skills directory for zero-shot `Jolteon-Pipe`, MCP, CLI, and `--strict` oracle workflows.
 - **4-tool MCP schema (`509` tokens total):** `eval`, `inspect`, `tx` (O(1) copy-on-write snapshot/rollback), and `export`.
@@ -171,7 +233,7 @@ crates/
 ├── jolteon-ir/    # Zero-dep #[repr(C)] Scene IR (Z-up meters): OpenPBR v1.1.2 (192 B), Camera, Light, Texture2D
 ├── jolteon-bvh/   # 16-bin SAH BVH2 + Karras-Aila pre-splits -> 128 B BVH4 + WiVe + Woop Tri4SoA (NEON/SSE2/wasm128)
 ├── jolteon-cpu/   # Tier 1 Core (0 deps, 0 GPU): realtime + fast + pt, Post-FX, <10 MB 4K PNG, EXR, loaders, oracle
-├── jolteon-gpu/   # Tier 2 Opt-In Apple Metal 3 HW-BVH + MetalSR (552 B) + MetalRR (7,080 B) + SHaRC (0 deps)
+├── jolteon-gpu/   # Metal and Vulkan ray queries, MetalSR (552 B), MetalRR (7,080 B) and SHaRC
 ├── jolteon-dsl/   # Declarative Jolteon-Pipe DSL, GBNF grammar, O(1) CoW tx Session
 ├── jolteon-cli/   # `jolteon` CLI + 509-token 4-tool `jolteon-mcp` + `--eval-blender` bridge
 └── jolteon-wasm/  # Zero-import wasm32-unknown-unknown (+simd128) C-ABI bundle (479 KB)

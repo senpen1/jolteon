@@ -1,0 +1,5 @@
+grain = noise(pos * 6);
+vein = abs(sin(x(pos) * 20 + grain * 8));
+base = mix(rgb(0.045, 0.12, 0.16), rgb(0.78, 0.83, 0.72), vein * vein);
+rough = 0.12 + grain * 0.24;
+coat = 0.55 + 0.3 * vein;

@@ -51,6 +51,20 @@ pub fn decode_image_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 
 /// Dispatch loader by extension (`.glb`, `.gltf`, `.obj`, `.stl`, `.usda`, `.blend`).
 pub fn load_scene_bytes(scene: &mut Scene, bytes: &[u8], ext: &str, alias: &str) -> Result<Vec<usize>, String> {
+    if scene.meshes.is_empty() && scene.objects.is_empty() && scene.textures.is_empty() {
+        let mut fresh = Scene::default();
+        let objects = decode_scene_bytes(&mut fresh, bytes, ext, alias)?;
+        fresh.env = scene.env.clone();
+        *scene = fresh;
+        return Ok(objects);
+    }
+    let mut candidate = scene.clone();
+    let objects = decode_scene_bytes(&mut candidate, bytes, ext, alias)?;
+    *scene = candidate;
+    Ok(objects)
+}
+
+fn decode_scene_bytes(scene: &mut Scene, bytes: &[u8], ext: &str, alias: &str) -> Result<Vec<usize>, String> {
     match ext.to_ascii_lowercase().as_str() {
         "glb" => load_glb(scene, bytes, alias),
         "gltf" => {
@@ -72,7 +86,25 @@ pub fn load_scene_bytes(scene: &mut Scene, bytes: &[u8], ext: &str, alias: &str)
 /// entire file in RAM; supports `.gltf` with external `.bin`/`.jpg`/`.png` resources!).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_scene_path(scene: &mut Scene, path: &std::path::Path, alias: &str) -> Result<Vec<usize>, String> {
+    if scene.meshes.is_empty() && scene.objects.is_empty() && scene.textures.is_empty() {
+        let mut fresh = Scene::default();
+        fresh.env = scene.env.clone();
+        let objects = decode_scene_path(&mut fresh, path, alias)?;
+        *scene = fresh;
+        return Ok(objects);
+    }
+    let mut candidate = scene.clone();
+    let objects = decode_scene_path(&mut candidate, path, alias)?;
+    *scene = candidate;
+    Ok(objects)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_scene_path(scene: &mut Scene, path: &std::path::Path, alias: &str) -> Result<Vec<usize>, String> {
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("glb").to_ascii_lowercase();
+    if ext == "blend" && crate::blender_bridge::available() {
+        return crate::blender_bridge::load(scene, path, alias);
+    }
     if ext == "glb" {
         return load_glb_file(scene, path, alias);
     }
@@ -80,7 +112,7 @@ pub fn load_scene_path(scene: &mut Scene, path: &std::path::Path, alias: &str) -
     if ext == "gltf" && !bytes.starts_with(b"glTF") {
         load_gltf_bytes(scene, &bytes, path.parent(), alias)
     } else {
-        load_scene_bytes(scene, &bytes, &ext, alias)
+        decode_scene_bytes(scene, &bytes, &ext, alias)
     }
 }
 
@@ -329,7 +361,7 @@ impl<'a> BinSource<'a> {
 /// Stream a `.glb` directly from disk: reads only the small JSON chunk + on-demand accessor/image
 /// byte ranges so a 70 MB `.glb` never sits in RAM simultaneously with decoded meshes & BVH4!
 #[cfg(not(target_arch = "wasm32"))]
-fn load_glb_file(scene: &mut Scene, path: &std::path::Path, alias: &str) -> Result<Vec<usize>, String> {
+pub(crate) fn load_glb_file(scene: &mut Scene, path: &std::path::Path, alias: &str) -> Result<Vec<usize>, String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).map_err(|e| format!("open '{}': {e}", path.display()))?;
     let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -519,29 +551,35 @@ fn load_gltf_core<'a>(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // Decode sequentially when compressed image payload > 2 MB (e.g. multi-2K PNG glTFs) so
-        // only ONE full-resolution PNG inflate buffer is ever resident at a time!
-        let total_img_bytes: usize = img_sources.iter().map(|s| match s {
-            ImgSource::BufRange(_, _, len) => *len,
-            ImgSource::Owned(b) => b.len(),
-            ImgSource::File(p) => std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0),
-            ImgSource::None => 0,
-        }).sum();
-        if total_img_bytes > 2_000_000 || images.len() <= 1 {
+        if images.len() <= 1 {
             for img_i in 0..images.len() { decode_one(img_i); }
         } else {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            let threads = images.len().min(2);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads {
-                    s.spawn(|| loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= images.len() { break; }
-                        decode_one(i);
-                    });
-                }
-            });
+            // Bound concurrent full-res PNG/JPEG inflate buffers to at most 4 on heavy texture
+            // payloads (>2 MB) so peak RSS stays controlled while utilizing multiple CPU cores.
+            let total_img_bytes: usize = img_sources.iter().map(|s| match s {
+                ImgSource::BufRange(_, _, len) => *len,
+                ImgSource::Owned(b) => b.len(),
+                ImgSource::File(p) => std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0),
+                ImgSource::None => 0,
+            }).sum();
+            let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+            let max_workers = if total_img_bytes > 2_000_000 { 4 } else { 8 };
+            let threads = avail.min(max_workers).min(images.len());
+            if threads <= 1 {
+                for img_i in 0..images.len() { decode_one(img_i); }
+            } else {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                let next = AtomicUsize::new(0);
+                std::thread::scope(|s| {
+                    for _ in 0..threads {
+                        s.spawn(|| loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= images.len() { break; }
+                            decode_one(i);
+                        });
+                    }
+                });
+            }
         }
     }
     // Drop raw owned image buffers immediately now that decode is complete.
@@ -576,7 +614,8 @@ fn load_gltf_core<'a>(
     let mats_j = root.get("materials").and_then(|v| v.as_arr()).unwrap_or(&[]);
     let mut mat_map: Vec<u32> = Vec::with_capacity(mats_j.len());
     for (mi, mj) in mats_j.iter().enumerate() {
-        let mname = mj.get("name").and_then(|v| v.as_str()).unwrap_or("gltf_mat").to_string();
+        let mname = mj.get("extras").and_then(|e| e.get("jolteon_material_name"))
+            .or_else(|| mj.get("name")).and_then(JVal::as_str).unwrap_or("gltf_mat").to_string();
         let mut pbr = OpenPbrParams::default();
         // glTF 2.0 spec §3.7.2.1 defaults: omitted baseColorFactor=[1,1,1,1], metallicFactor=1.0, roughnessFactor=1.0
         pbr.base_color = [1.0, 1.0, 1.0];
@@ -656,6 +695,7 @@ fn load_gltf_core<'a>(
         if let Some(am) = mj.get("alphaMode").and_then(|v| v.as_str()) {
             match am {
                 "MASK" => pbr.flags |= LOBE_ALPHA_MASK,
+                "BLEND" if pbr.opacity <= 0.0 => pbr.flags |= LOBE_ALPHA_MASK,
                 "BLEND" => pbr.flags |= LOBE_ALPHA_BLEND,
                 _ => {}
             }
@@ -670,6 +710,9 @@ fn load_gltf_core<'a>(
             }
             if let Some(v) = ext.get("KHR_materials_transmission").and_then(|e| e.get("transmissionFactor")).and_then(|v| v.as_f32()) {
                 pbr.transmission_weight = v;
+            }
+            if let Some(d) = ext.get("KHR_materials_dispersion").and_then(|e| e.get("dispersion")).and_then(|v| v.as_f32()) {
+                pbr.transmission_dispersion = d.max(0.0);
             }
             if let Some(vol) = ext.get("KHR_materials_volume") {
                 if let Some(ad) = vol.get("attenuationDistance").and_then(|v| v.as_f32()) { pbr.transmission_depth = ad; }
@@ -688,8 +731,11 @@ fn load_gltf_core<'a>(
             }
             if let Some(sh) = ext.get("KHR_materials_sheen") {
                 if let Some(c) = sh.get("sheenColorFactor").and_then(|v| v.as_vec3()) {
-                    pbr.fuzz_color = c;
+                    // glTF packs the total sheen reflectance into a single RGB factor.
                     pbr.fuzz_weight = c[0].max(c[1]).max(c[2]);
+                    if pbr.fuzz_weight > 0.0 {
+                        pbr.fuzz_color = c.map(|v| v / pbr.fuzz_weight);
+                    }
                 }
                 if let Some(r) = sh.get("sheenRoughnessFactor").and_then(|v| v.as_f32()) { pbr.fuzz_roughness = r; }
             }
@@ -705,7 +751,32 @@ fn load_gltf_core<'a>(
             if ext.get("KHR_materials_unlit").is_some() { pbr.flags |= LOBE_UNLIT; }
         }
 
+        let extras = mj.get("extras");
+        if extras.and_then(|e| e.get("jolteon_glossy_tint")).and_then(JVal::as_bool) == Some(true) {
+            pbr.flags |= jolteon_ir::LOBE_GLOSSY_TINT;
+        }
+        if let Some(tint) = extras.and_then(|e| e.get("jolteon_mixed_glossy_color")).and_then(JVal::as_vec3) {
+            pbr.flags |= jolteon_ir::LOBE_MIXED_GLOSSY;
+            pbr.specular_color = tint;
+        }
+        if let Some(weight) = extras.and_then(|e| e.get("jolteon_velvet_weight")).and_then(JVal::as_f32) {
+            pbr.flags |= jolteon_ir::LOBE_ASHIKHMIN_VELVET;
+            pbr.fuzz_weight = weight.clamp(0.0, 1.0);
+            if let Some(tint) = extras.and_then(|e| e.get("jolteon_velvet_color")).and_then(JVal::as_vec3) {
+                pbr.fuzz_color = tint;
+            }
+        }
+        if let Some(value) = extras.and_then(|e| e.get("jolteon_dispersion")).and_then(JVal::as_f32) {
+            pbr.transmission_dispersion = value.max(0.0);
+        }
+        if let Some(color) = extras.and_then(|e| e.get("jolteon_transmission_color")).and_then(JVal::as_vec3) {
+            pbr.transmission_color = color;
+        }
         let mut mat = Material::from_pbr(if mname.is_empty() { format!("mat_{mi}") } else { mname }, pbr);
+        if let Some(src) = extras.and_then(|e| e.get("jolteon_shader")) {
+            let src = src.as_str().ok_or_else(|| format!("material '{}': jolteon_shader must be text", mat.name))?;
+            mat.svm = jolteon_ir::shader::compile(src).map_err(|e| format!("material '{}': {e}", mat.name))?;
+        }
         mat.textures = mtex;
         mat_map.push(scene.add_material(mat));
     }
@@ -876,6 +947,62 @@ fn load_gltf_core<'a>(
         .and_then(|l| l.as_arr())
         .unwrap_or(&[]);
 
+    let active_scene = root.get("scene").and_then(JVal::as_usize).unwrap_or(0);
+    if let Some(extras) = root.get("scenes").and_then(JVal::as_arr)
+        .and_then(|scenes| scenes.get(active_scene)).and_then(|s| s.get("extras"))
+    {
+        if let Some(view) = extras.get("jolteon_view_transform").and_then(JVal::as_str) {
+            scene.view_transform = jolteon_ir::ToneMapper::from_str_opt(view);
+            scene.exposure_ev = extras.get("jolteon_exposure_ev").and_then(JVal::as_f32);
+        }
+        if let Some(cycles) = extras.get("jolteon_cycles") {
+            if let Some(max_bounces) = cycles.get("max_bounces").and_then(JVal::as_usize) {
+                scene.cycles_sampling = Some(jolteon_ir::CyclesSampling {
+                    max_bounces: max_bounces.min(1024) as u32,
+                    direct_clamp: cycles.get("direct_clamp").and_then(JVal::as_f32).unwrap_or(0.0),
+                    indirect_clamp: cycles.get("indirect_clamp").and_then(JVal::as_f32).unwrap_or(0.0),
+                });
+            }
+        }
+        if let Some(rgb) = extras.get("jolteon_world").and_then(JVal::as_vec3) {
+            scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::from_array(rgb));
+        }
+        for area in extras.get("jolteon_area_lights").and_then(JVal::as_arr).unwrap_or_default() {
+            let vector = |key| area.get(key).and_then(JVal::as_vec3).map(Vec3::from_array);
+            let (Some(pos), Some(dir), Some(up), Some(color)) =
+                (vector("pos"), vector("dir"), vector("up"), vector("color")) else { continue };
+            let name = area.get("name").and_then(JVal::as_str).unwrap_or("area");
+            let width = area.get("width").and_then(JVal::as_f32).unwrap_or(1.0);
+            let height = area.get("height").and_then(JVal::as_f32).unwrap_or(width);
+            let power = area.get("power").and_then(JVal::as_f32).unwrap_or(0.0);
+            let mut light = if area.get("shape").and_then(JVal::as_str) == Some("DISK") {
+                Light::area_disk(name, pos, pos + dir, width * 0.5, color, power)
+            } else {
+                Light::area_rect(name, pos, pos + dir, width, height, color, power)
+            };
+            light.mesh_emitter = area.get("shape").and_then(JVal::as_str) == Some("EMITTER");
+            light.up = up;
+            light.falloff_smooth = area.get("smooth").and_then(JVal::as_f32).unwrap_or(0.0).max(0.0);
+            if let Some(profile) = area.get("profile").and_then(JVal::as_arr) {
+                if profile.len() == 8 * 8 * 3 {
+                    let values: Vec<f32> = profile.iter().map(|v| v.as_f32().unwrap_or_default()).collect();
+                    let scale = values.iter().copied().fold(0.0f32, f32::max);
+                    if scale > 0.0 {
+                        let mut rgba = Vec::with_capacity(8 * 8 * 4);
+                        for rgb in values.chunks_exact(3) {
+                            rgba.extend(rgb.iter().map(|c| (c / scale * 255.0).round() as u8));
+                            rgba.push(255);
+                        }
+                        let id = scene.add_texture(Texture2D::from_rgba8(name, 8, 8, rgba, false));
+                        light.angular_profile = Some((id, scale));
+                    }
+                    light.visible_camera = area.get("camera_visible").and_then(JVal::as_bool).unwrap_or(false);
+                }
+            }
+            scene.lights.push(light);
+        }
+    }
+
     let mut has_parent = vec![false; nodes.len()];
     for n in nodes {
         for ch in n.get("children").and_then(|v| v.as_arr()).unwrap_or(&[]) {
@@ -918,6 +1045,7 @@ fn load_gltf_core<'a>(
                 };
                 let mut obj = SceneObject::new(0, &obj_name, s_mesh);
                 obj.set_transform(world_m);
+                obj.casts_shadow = node.get("extras").and_then(|e| e.get("jolteon_visible_shadow")).and_then(JVal::as_bool).unwrap_or(true);
                 obj.is_collision_hull = is_collision_hull_name(&obj_name) || is_collision_hull_name(mname);
                 obj.lod_level = detect_lod_level(&obj_name).max(detect_lod_level(mname));
                 obj.is_hero = !obj.is_collision_hull && obj.lod_level == 0;
@@ -951,6 +1079,16 @@ fn load_gltf_core<'a>(
                         scene.camera.z_near = p.get("znear").and_then(|v| v.as_f32()).unwrap_or(0.01).max(1e-4);
                         scene.camera.z_far = p.get("zfar").and_then(|v| v.as_f32()).unwrap_or(1000.0).max(scene.camera.z_near + 1.0);
                     }
+                    if let Some(camera) = cj.get("extras").and_then(|e| e.get("jolteon_camera")) {
+                        if let Some(mm) = camera.get("lens_mm").and_then(JVal::as_f32) { scene.camera.focal_length_mm = mm; }
+                        if let Some(f) = camera.get("fstop").and_then(JVal::as_f32) { scene.camera.f_stop = f; }
+                        if let Some(d) = camera.get("focus").and_then(JVal::as_f32) { scene.camera.focus_distance = d; }
+                        scene.camera.aperture_blades = camera.get("blades").and_then(JVal::as_usize).unwrap_or(0).min(64) as u32;
+                        scene.camera.aperture_rotation = camera.get("rotation").and_then(JVal::as_f32).unwrap_or(0.0);
+                        scene.camera.aperture_ratio = camera.get("ratio").and_then(JVal::as_f32).unwrap_or(1.0).max(0.01);
+                        if let Some(x) = camera.get("shift_x").and_then(JVal::as_f32) { scene.camera.shift_x = x; }
+                        if let Some(y) = camera.get("shift_y").and_then(JVal::as_f32) { scene.camera.shift_y = y; }
+                    }
                     scene.camera_from_asset = true;
                 }
             }
@@ -965,17 +1103,24 @@ fn load_gltf_core<'a>(
                 let pos = world_m.transform_point(Vec3::ZERO);
                 let dir = world_m.transform_vector(Vec3::new(0.0, 0.0, -1.0)).normalize();
                 let lname = lj.get("name").and_then(|v| v.as_str()).unwrap_or("gltf_light");
-                match ltype {
-                    "directional" => scene.lights.push(Light::sun(lname, -dir, col, intensity, 0.53)),
+                let property = |key| node.get("extras").and_then(|e| e.get(key)).and_then(JVal::as_f32);
+                let radius = property("jolteon_light_radius").unwrap_or(0.05);
+                let col = node.get("extras").and_then(|e| e.get("jolteon_light_color"))
+                    .and_then(JVal::as_vec3).map(Vec3::from_array).unwrap_or(col);
+                let intensity = property("jolteon_light_power").unwrap_or(intensity);
+                let mut light = match ltype {
+                    "directional" => Light::sun(lname, -dir, col, intensity, property("jolteon_sun_angle").unwrap_or(0.53)),
                     "spot" => {
                         let spot = lj.get("spot");
                         let inner = spot.and_then(|s| s.get("innerConeAngle")).and_then(|v| v.as_f32()).unwrap_or(0.0);
                         let outer = spot.and_then(|s| s.get("outerConeAngle")).and_then(|v| v.as_f32()).unwrap_or(0.7854);
                         let blend = if outer > 1e-4 { (1.0 - inner / outer).clamp(0.0, 1.0) } else { 0.15 };
-                        scene.lights.push(Light::spot(lname, pos, dir, col, intensity, outer * 2.0, blend, 0.05));
+                        Light::spot(lname, pos, dir, col, intensity, outer * 2.0, blend, radius)
                     }
-                    _ => scene.lights.push(Light::point(lname, pos, col, intensity, 0.05)),
-                }
+                    _ => Light::point(lname, pos, col, intensity, radius),
+                };
+                light.falloff_smooth = property("jolteon_falloff_smooth").unwrap_or(0.0).max(0.0);
+                scene.lights.push(light);
             }
         }
 

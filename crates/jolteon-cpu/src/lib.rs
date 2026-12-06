@@ -9,6 +9,8 @@
 //! - 9-Invariant `--strict` Render Oracle & ~95-Token `inspect()` (`oracle`)
 
 pub mod blend;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod blender_bridge;
 pub mod bsdf;
 pub mod encode;
 pub mod env;
@@ -178,6 +180,33 @@ pub fn render_realtime_step(
 pub fn render_contact_sheet(scene: &Scene, cfg: &RenderConfig, kind: &str) -> Result<Vec<u8>, String> {
     let bvh = SceneBvh::build(scene, cfg.include_collision_hulls, cfg.lod_level);
     let baked_env = env::BakedEnv::build(&scene.env);
+    render_contact_sheet_with(scene, cfg, kind, |s, tile_cfg| {
+        let mut hist = realtime::TemporalHistory::new();
+        let mut buf = match tile_cfg.engine {
+            RenderEngineKind::Fast => fast_eevee::render_fast_eevee(s, &bvh, &baked_env, tile_cfg),
+            RenderEngineKind::Realtime => {
+                realtime::render_realtime_frame(s, &bvh, &baked_env, tile_cfg, &mut hist, false)
+            }
+            RenderEngineKind::Path => path_cycles::render_path_cycles(s, &bvh, &baked_env, tile_cfg),
+        };
+        if tile_cfg.engine == RenderEngineKind::Path {
+            postfx::denoise_atrous(&mut buf, tile_cfg.denoise);
+        }
+        let mut rgba = postfx::resolve_to_rgba8(&buf, tile_cfg.tonemap, tile_cfg.exposure_ev, tile_cfg.auto_exposure, tile_cfg.transparent_bg);
+        if tile_cfg.engine == RenderEngineKind::Realtime && tile_cfg.fxaa_enabled {
+            realtime::apply_fxaa_rgba8(&mut rgba, tile_cfg.width, tile_cfg.height);
+        }
+        Ok(rgba)
+    })
+}
+
+/// Compose the same camera views using a caller-supplied renderer.
+pub fn render_contact_sheet_with(
+    scene: &Scene,
+    cfg: &RenderConfig,
+    kind: &str,
+    mut render: impl FnMut(&Scene, &RenderConfig) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
     let bounds = scene.hero_bounds(cfg.include_collision_hulls, cfg.lod_level);
     let tile_w = (cfg.width / 2).clamp(128, 512);
     let tile_h = (cfg.height / 2).clamp(128, 512);
@@ -197,22 +226,11 @@ pub fn render_contact_sheet(scene: &Scene, cfg: &RenderConfig, kind: &str) -> Re
     for (az, el) in angles {
         let mut s = scene.clone();
         s.camera.frame_aabb(bounds, 0.72, az, el, aspect);
-        let mut hist = realtime::TemporalHistory::new();
-        let mut buf = match tile_cfg.engine {
-            RenderEngineKind::Fast => fast_eevee::render_fast_eevee(&s, &bvh, &baked_env, &tile_cfg),
-            RenderEngineKind::Realtime => {
-                realtime::render_realtime_frame(&s, &bvh, &baked_env, &tile_cfg, &mut hist, false)
-            }
-            RenderEngineKind::Path => path_cycles::render_path_cycles(&s, &bvh, &baked_env, &tile_cfg),
-        };
-        if tile_cfg.engine == RenderEngineKind::Path {
-            postfx::denoise_atrous(&mut buf, tile_cfg.denoise);
+        let pixels = render(&s, &tile_cfg)?;
+        if pixels.len() != (tile_w * tile_h * 4) as usize {
+            return Err("contact sheet renderer returned an unexpected image size".into());
         }
-        let mut rgba = postfx::resolve_to_rgba8(&buf, tile_cfg.tonemap, tile_cfg.exposure_ev, tile_cfg.auto_exposure, tile_cfg.transparent_bg);
-        if tile_cfg.engine == RenderEngineKind::Realtime && tile_cfg.fxaa_enabled {
-            realtime::apply_fxaa_rgba8(&mut rgba, tile_w, tile_h);
-        }
-        tiles.push(rgba);
+        tiles.push(pixels);
     }
 
     Ok(encode::compose_contact_sheet(&tiles, tile_w, tile_h, cols, rows))

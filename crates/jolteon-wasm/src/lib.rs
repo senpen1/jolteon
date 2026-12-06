@@ -117,7 +117,7 @@ pub extern "C" fn jolteon_session_eval(id: u32, ptr: *const u8, len: usize, stri
         let mut s = st.borrow_mut();
         let Some(sess) = s.sessions.get_mut(&id) else { return s.set_err(format!("invalid session {id}")); };
         let out = sess.eval(&code, strict != 0);
-        if out.ok || strict == 0 { s.set_ok_str(out.summary) } else { s.set_err(out.summary) }
+        if out.rendered && (out.ok || strict == 0) { s.set_ok_str(out.summary) } else { s.set_err(out.summary) }
     })
 }
 

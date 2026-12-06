@@ -139,6 +139,42 @@ pub fn audit_render(
     cfg: &RenderConfig,
     elapsed_ms: f64,
 ) -> RenderAudit {
+    let acc = collect_audit_accum(scene, buf, rgba8);
+    acc.finalize(scene, bvh, cfg, elapsed_ms)
+}
+
+/// Evaluate all 9 falsifiable mathematical invariants without requiring a prebuilt CPU [`SceneBvh`].
+///
+/// Traces the few audit rays (camera clearance and occluded-object attribution) directly against
+/// object world AABBs sorted nearest-first and local-space triangles.
+pub fn audit_render_no_bvh(
+    scene: &Scene,
+    buf: &RenderBuffers,
+    rgba8: &[u8],
+    cfg: &RenderConfig,
+    elapsed_ms: f64,
+) -> RenderAudit {
+    let acc = collect_audit_accum(scene, buf, rgba8);
+    let obj_bounds: Vec<(usize, jolteon_ir::Aabb)> = scene
+        .objects
+        .iter()
+        .enumerate()
+        .filter(|(_, obj)| {
+            obj.visible
+                && (!obj.is_collision_hull || cfg.include_collision_hulls)
+                && obj.lod_level == cfg.lod_level
+        })
+        .filter_map(|(oi, _)| {
+            let b = scene.object_bounds(oi);
+            b.is_valid().then_some((oi, b))
+        })
+        .collect();
+    acc.finalize_with_raycast(scene, cfg, elapsed_ms, |ray| {
+        raycast_scene_direct(scene, &obj_bounds, ray)
+    })
+}
+
+fn collect_audit_accum(scene: &Scene, buf: &RenderBuffers, rgba8: &[u8]) -> StreamingAuditAccum {
     let w = buf.width as usize;
     let h = buf.height as usize;
     let mut acc = StreamingAuditAccum::new(buf.width, buf.height, scene.lights.len());
@@ -159,7 +195,82 @@ pub fn audit_render(
     acc.shadow_tests = buf.shadow_tests;
     acc.noise_p95 = buf.noise_p95;
     acc.converged_pct = buf.converged_pct;
-    acc.finalize(scene, bvh, cfg, elapsed_ms)
+    acc
+}
+
+/// Fast AABB-slabs hit test returning entry distance if the ray intersects `aabb` within `[t_min, t_max]`.
+#[inline]
+fn ray_aabb_enter(ray: &Ray, aabb: jolteon_ir::Aabb, t_max: f32) -> Option<f32> {
+    let inv = Vec3::new(
+        if ray.dir.x.abs() > 1e-12 { 1.0 / ray.dir.x } else { 1e12f32.copysign(ray.dir.x) },
+        if ray.dir.y.abs() > 1e-12 { 1.0 / ray.dir.y } else { 1e12f32.copysign(ray.dir.y) },
+        if ray.dir.z.abs() > 1e-12 { 1.0 / ray.dir.z } else { 1e12f32.copysign(ray.dir.z) },
+    );
+    let t0 = (aabb.min - ray.origin) * inv;
+    let t1 = (aabb.max - ray.origin) * inv;
+    let tmin = t0.min(t1);
+    let tmax = t0.max(t1);
+    let enter = tmin.x.max(tmin.y).max(tmin.z).max(ray.t_min);
+    let exit = tmax.x.min(tmax.y).min(tmax.z).min(t_max);
+    (enter <= exit).then_some(enter)
+}
+
+/// Direct closest-hit raycast over visible objects using world-AABB pruning and local-space Möller–Trumbore.
+fn raycast_scene_direct(
+    scene: &Scene,
+    obj_bounds: &[(usize, jolteon_ir::Aabb)],
+    ray: &Ray,
+) -> Option<(f32, usize)> {
+    let mut candidates: Vec<(f32, usize)> = obj_bounds
+        .iter()
+        .filter_map(|&(oi, b)| ray_aabb_enter(ray, b, ray.t_max).map(|t| (t, oi)))
+        .collect();
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut best_t = ray.t_max;
+    let mut best_obj: Option<usize> = None;
+    for (aabb_t, oi) in candidates {
+        if aabb_t > best_t {
+            break;
+        }
+        let obj = &scene.objects[oi];
+        let Some(mesh) = scene.meshes.get(obj.mesh_idx) else {
+            continue;
+        };
+        let lo = obj.inv_transform.transform_point(ray.origin);
+        let ld = obj.inv_transform.transform_vector(ray.dir);
+        for &[i0, i1, i2] in &mesh.indices {
+            let (i0, i1, i2) = (i0 as usize, i1 as usize, i2 as usize);
+            if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len() {
+                continue;
+            }
+            let p0 = mesh.positions[i0];
+            let e1 = mesh.positions[i1] - p0;
+            let e2 = mesh.positions[i2] - p0;
+            let h = ld.cross(e2);
+            let det = e1.dot(h);
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let inv_det = 1.0 / det;
+            let s = lo - p0;
+            let u = s.dot(h) * inv_det;
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let q = s.cross(e1);
+            let v = ld.dot(q) * inv_det;
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = e2.dot(q) * inv_det;
+            if t >= ray.t_min && t < best_t {
+                best_t = t;
+                best_obj = Some(oi);
+            }
+        }
+    }
+    best_obj.map(|oi| (best_t, oi))
 }
 
 /// Ray probe at normalized screen `(u, v)` (`[0,1]×[0,1]`, y=0 top) for agent `inspect(probe=(u,v))`.
@@ -712,6 +823,22 @@ impl StreamingAuditAccum {
     }
 
     pub fn finalize(self, scene: &Scene, bvh: &SceneBvh, cfg: &RenderConfig, elapsed_ms: f64) -> RenderAudit {
+        self.finalize_with_raycast(scene, cfg, elapsed_ms, |ray| {
+            bvh.intersect_closest(ray)
+                .map(|hit| (hit.t, bvh.tris[hit.tri_idx as usize].obj_idx as usize))
+        })
+    }
+
+    fn finalize_with_raycast<F>(
+        self,
+        scene: &Scene,
+        cfg: &RenderConfig,
+        elapsed_ms: f64,
+        closest_hit: F,
+    ) -> RenderAudit
+    where
+        F: Fn(&Ray) -> Option<(f32, usize)>,
+    {
         let w = self.w;
         let h = self.h;
         let n = self.total_px.max(1);
@@ -729,16 +856,16 @@ impl StreamingAuditAccum {
             (scene.camera.target - scene.camera.pos).normalize(),
         ];
         for &d in &probe_dirs {
-            if let Some(hit) = bvh.intersect_closest(&Ray::new(scene.camera.pos, d, 1e-5, 1e4)) {
-                cam_clear_m = cam_clear_m.min(hit.t);
+            if let Some((hit_t, _)) = closest_hit(&Ray::new(scene.camera.pos, d, 1e-5, 1e4)) {
+                cam_clear_m = cam_clear_m.min(hit_t);
             }
         }
         let mut parity_hits = 0u32;
         let mut z_origin = scene.camera.pos;
         for _ in 0..8 {
-            if let Some(hit) = bvh.intersect_closest(&Ray::new(z_origin, Vec3::Z, 1e-4, 1e4)) {
+            if let Some((hit_t, _)) = closest_hit(&Ray::new(z_origin, Vec3::Z, 1e-4, 1e4)) {
                 parity_hits += 1;
-                z_origin = z_origin + Vec3::Z * (hit.t + 2e-4);
+                z_origin = z_origin + Vec3::Z * (hit_t + 2e-4);
             } else { break; }
         }
         let cam_inside = (parity_hits & 1) == 1 && cam_clear_m < 0.5;
@@ -841,8 +968,8 @@ impl StreamingAuditAccum {
                 let to_c = b.center() - scene.camera.pos;
                 let dist = to_c.len();
                 if dist > 1e-4 {
-                    if let Some(hit) = bvh.intersect_closest(&Ray::new(scene.camera.pos, to_c * (1.0 / dist), 1e-4, dist)) {
-                        let hit_obj = &scene.objects[bvh.tris[hit.tri_idx as usize].obj_idx as usize];
+                    if let Some((_, hit_oi)) = closest_hit(&Ray::new(scene.camera.pos, to_c * (1.0 / dist), 1e-4, dist)) {
+                        let hit_obj = &scene.objects[hit_oi];
                         if hit_obj.id != obj.id {
                             occluder = Some(hit_obj.name.clone());
                             occluder_is_hero = hit_obj.is_hero;

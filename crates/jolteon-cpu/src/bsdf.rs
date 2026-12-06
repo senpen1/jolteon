@@ -81,6 +81,7 @@ pub struct SurfacePoint {
     pub transmission_weight: f32,
     pub transmission_color: Vec3,
     pub transmission_depth: f32,
+    pub dispersion: f32,
     pub thin_walled: bool,
     pub coat_weight: f32,
     pub coat_roughness: f32,
@@ -100,6 +101,21 @@ pub struct SurfacePoint {
 }
 
 impl SurfacePoint {
+    /// Sample the RGB environment at the three Snell directions for a dispersive preview.
+    pub fn refracted_environment(&self, incident: Vec3, sample: impl Fn(Vec3) -> Vec3) -> Vec3 {
+        let cos_i = -self.shading_n.dot(incident).clamp(-1.0, 0.0);
+        let refract = |ior: f32| {
+            let eta = 1.0 / ior;
+            let k = (1.0 - eta * eta * (1.0 - cos_i * cos_i)).max(0.0);
+            (incident * eta + self.shading_n * (eta * cos_i - k.sqrt())).normalize()
+        };
+        if self.dispersion <= 0.0 { return sample(refract(self.ior)); }
+        Vec3::from_array(std::array::from_fn(|i| {
+            let ior = jolteon_ir::dispersed_ior(self.ior, self.dispersion, i);
+            sample(refract(ior)).axis(i)
+        }))
+    }
+
     /// Resolve material textures (including Hullyeah's `normalTexture`, `occlusionTexture`, ORM, `baseColorTexture`).
     pub fn resolve(
         mat: &Material,
@@ -209,6 +225,29 @@ impl SurfacePoint {
         }
 
         let (gn, sn) = if front_face { (geom_n, n) } else { (-geom_n, -n) };
+        let mut flags = p.flags;
+        let mut trans_color = Vec3::from_array(p.transmission_color);
+        let mut ior = p.specular_ior;
+        let mut dispersion = p.transmission_dispersion;
+        let mut coat = p.coat_weight;
+        if !mat.svm.is_empty() {
+            let mut surface = jolteon_ir::shader::ShaderSurface {
+                base: base_color, rough: roughness, metallic: metalness, emission, trans_color, ior, dispersion, coat,
+            };
+            surface.shade(&mat.svm, pos, sn, uv_x);
+            base_color = surface.base;
+            roughness = surface.rough;
+            metalness = surface.metallic;
+            emission = surface.emission;
+            trans_color = surface.trans_color;
+            ior = surface.ior;
+            dispersion = surface.dispersion;
+            coat = surface.coat;
+            flags &= !(LOBE_METAL | LOBE_EMISSION | LOBE_COAT);
+            if coat > 1e-4 { flags |= LOBE_COAT; }
+            if metalness > 1e-4 { flags |= LOBE_METAL; }
+            if emission.max_elem() > 1e-5 { flags |= LOBE_EMISSION; }
+        }
         let onb = if fast_rt {
             Onb { t: Vec3::X, b: Vec3::Y, n: sn }
         } else {
@@ -247,14 +286,15 @@ impl SurfacePoint {
             roughness: r_clamped,
             alpha_x,
             alpha_y,
-            ior: p.specular_ior.clamp(1.01, 3.0),
+            ior: ior.clamp(1.01, 3.0),
             specular_color: Vec3::from_array(p.specular_color).clamp(0.0, 1.0),
             specular_weight: p.specular_weight.clamp(0.0, 1.0),
             transmission_weight: p.transmission_weight.clamp(0.0, 1.0),
-            transmission_color: Vec3::from_array(p.transmission_color).clamp(0.0, 1.0),
+            transmission_color: trans_color.clamp(0.0, 1.0),
             transmission_depth: p.transmission_depth.max(0.0),
             thin_walled: (p.flags & LOBE_THIN_WALLED) != 0,
-            coat_weight: p.coat_weight.clamp(0.0, 1.0),
+            dispersion: if p.flags & LOBE_THIN_WALLED == 0 { dispersion.max(0.0) } else { 0.0 },
+            coat_weight: coat.clamp(0.0, 1.0),
             coat_roughness: p.coat_roughness.clamp(0.015, 1.0),
             coat_ior: p.coat_ior.clamp(1.01, 2.5),
             coat_color: Vec3::from_array(p.coat_color).clamp(0.0, 1.0),
@@ -268,7 +308,7 @@ impl SurfacePoint {
             emission,
             baked_ao: baked_ao.clamp(0.05, 1.0),
             opacity: opacity.clamp(0.0, 1.0),
-            flags: p.flags,
+            flags,
         }
     }
 
@@ -586,7 +626,13 @@ pub fn eval_bsdf(sp: &SurfacePoint, wo_w: Vec3, wi_w: Vec3) -> Vec3 {
             (f_avg.y * f_avg.y * e_avg) / (1.0 - f_avg.y * (1.0 - e_avg)).max(1e-4),
             (f_avg.z * f_avg.z * e_avg) / (1.0 - f_avg.z * (1.0 - e_avg)).max(1e-4),
         );
-        f_metal = fm * (d_ggx * g2 / denom) + f_ms_col * f_ms_geom;
+        f_metal = if sp.flags & jolteon_ir::LOBE_MIXED_GLOSSY != 0 {
+            sp.specular_color * (d_ggx * g2 / denom)
+        } else if sp.flags & jolteon_ir::LOBE_GLOSSY_TINT != 0 {
+            sp.base_color * (d_ggx * g2 / denom)
+        } else {
+            fm * (d_ggx * g2 / denom) + f_ms_col * f_ms_geom
+        };
     }
 
     // 2. Dielectric base (glossy specular + Kulla-Conty MS + reciprocal energy-conserving EON diffuse slab)
@@ -679,6 +725,14 @@ pub fn eval_bsdf(sp: &SurfacePoint, wo_w: Vec3, wi_w: Vec3) -> Vec3 {
 
     // 4. Cloth / Dust Sheen (strictly reciprocal Zeltner/OpenPBR albedo-scaled grazing Charlie lobe)
     if (sp.flags & LOBE_FUZZ) != 0 && sp.fuzz_weight > 1e-4 {
+        if sp.flags & jolteon_ir::LOBE_ASHIKHMIN_VELVET != 0 {
+            // Ashikhmin's inverted Gaussian microfacet distribution.
+            let sin2 = (1.0 - h.z * h.z).max(1e-6);
+            let sigma2 = sp.fuzz_roughness.powi(2);
+            let d = (-h.z * h.z / (sin2 * sigma2)).exp() / (PI * sigma2 * sin2 * sin2);
+            let g = (2.0 * h.z * wi.z.min(wo.z) / vo_h).min(1.0);
+            return f_base + sp.fuzz_color * (sp.fuzz_weight * d * g / denom);
+        }
         let inv_r = 1.0 / sp.fuzz_roughness.clamp(0.05, 1.0);
         let sin2h = (1.0 - h.z * h.z).max(1e-5);
         let d_sheen = (2.0 + inv_r) * sin2h.powf(0.5 * inv_r) / TAU;
@@ -796,7 +850,7 @@ pub fn sample_bsdf(sp: &SurfacePoint, wo_w: Vec3, u_lobe: f32, u: Vec2, front_fa
         let trans_num = rem * w_diel * sp.transmission_weight * (1.0 - f_micro) * g2_g1;
         return Some(BsdfSample {
             wi: sp.onb.to_world(wi_local),
-            weight: sp.transmission_color * (trans_num / w_trans.max(1e-5)).min(4.0),
+            weight: (if sp.transmission_depth > 0.0 { Vec3::ONE } else { sp.transmission_color }) * (trans_num / w_trans.max(1e-5)).min(4.0),
             pdf: w_trans,
             is_delta: sp.roughness < 0.06,
             is_transmission: true,
