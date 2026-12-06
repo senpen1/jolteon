@@ -70,9 +70,25 @@ pub struct TlasInstanceDesc {
     pub opaque: bool,
 }
 
+/// Per-mesh-slice copy/bake record consumed by `pack_unique_meshes_into`.
+#[derive(Clone, Copy, Debug)]
+pub struct MeshPackSlice {
+    pub scene_mesh_idx: usize,
+    /// `Some(oi)` when coalesced into a static world-space BLAS; `None` for local-space instanced BLAS.
+    pub static_obj_idx: Option<usize>,
+    pub vert_offset: usize,
+    pub vert_count: usize,
+    pub local_vert_base: u32,
+    pub tri_offset: usize,
+    pub tri_count: usize,
+    pub mat_override: Option<u32>,
+    pub oid_slot: u32,
+}
+
 /// Precomputed layout plan for zero-copy BLAS/TLAS scene upload.
 pub struct InstancedScenePlan {
     pub meshes: Vec<BlasMeshDesc>,
+    pub pack_slices: Vec<MeshPackSlice>,
     pub tlas_instances: Vec<TlasInstanceDesc>,
     pub gpu_instances: Vec<GpuInstance>,
     pub total_verts: usize,
@@ -219,7 +235,9 @@ fn oct_encode_snorm16x2(n: Vec3) -> u32 {
     (ix as u32) | ((iy as u32) << 16)
 }
 
-/// Build the 2-level BLAS/TLAS instancing plan from `Scene` without duplicating shared meshes.
+/// Build the 2-level BLAS/TLAS instancing plan from `Scene` without duplicating shared meshes,
+/// coalescing groups of `>= 4` single-use static objects into unified world-space BLASes to
+/// eliminate TLAS overlap and driver per-BLAS build overhead.
 pub fn plan_instanced_scene(
     scene: &Scene,
     include_hulls: bool,
@@ -237,16 +255,10 @@ pub fn plan_instanced_scene(
         .map(|m| (m.pbr.flags & LOBE_TRANSMISSION) != 0 && m.pbr.transmission_weight > 0.3)
         .collect();
 
-    // Map `scene_mesh_idx -> blas_idx` so every referenced mesh builds exactly ONE BLAS.
-    let mut mesh_to_blas: Vec<Option<usize>> = vec![None; scene.meshes.len()];
-    let mut meshes: Vec<BlasMeshDesc> = Vec::new();
-    let mut mesh_has_alpha: Vec<bool> = Vec::new();
-    let mut mesh_has_trans: Vec<bool> = Vec::new();
-    let mut total_verts = 0usize;
-    let mut total_tris = 0usize;
-
-    // First pass: register all unique referenced meshes and inspect their intrinsic material flags.
-    for obj in &scene.objects {
+    // 1. Collect visible objects and count per-mesh references to separate shared vs single-use meshes.
+    let mut visible_objs: Vec<usize> = Vec::with_capacity(scene.objects.len());
+    let mut mesh_ref_count: Vec<u32> = vec![0; scene.meshes.len()];
+    for (oi, obj) in scene.objects.iter().enumerate() {
         if !obj.visible || (obj.is_collision_hull && !include_hulls) || obj.lod_level != lod_level {
             continue;
         }
@@ -256,68 +268,49 @@ pub fn plan_instanced_scene(
         if mesh.indices.is_empty() || mesh.positions.is_empty() {
             continue;
         }
-        let blas_idx = if let Some(bi) = mesh_to_blas[obj.mesh_idx] {
-            bi
-        } else {
-            let bi = meshes.len();
-            mesh_to_blas[obj.mesh_idx] = Some(bi);
-            let mut m_alpha = false;
-            let mut m_trans = false;
-            if mesh.tri_materials.is_empty() {
-                m_alpha = *mat_is_alpha.first().unwrap_or(&false);
-                m_trans = *mat_is_trans.first().unwrap_or(&false);
-            } else {
-                for &mi in &mesh.tri_materials {
-                    let idx = mi.min(mat_cap) as usize;
-                    if *mat_is_alpha.get(idx).unwrap_or(&false) {
-                        m_alpha = true;
-                    }
-                    if *mat_is_trans.get(idx).unwrap_or(&false) {
-                        m_trans = true;
-                    }
-                    if m_alpha && m_trans {
-                        break;
-                    }
-                }
-            }
-            meshes.push(BlasMeshDesc {
-                scene_mesh_idx: obj.mesh_idx,
-                vert_offset: total_verts,
-                vert_count: mesh.positions.len(),
-                tri_offset: total_tris,
-                tri_count: mesh.indices.len(),
-                opaque: !m_alpha,
-            });
-            mesh_has_alpha.push(m_alpha);
-            mesh_has_trans.push(m_trans);
-            total_verts += mesh.positions.len();
-            total_tris += mesh.indices.len();
-            bi
-        };
-        // If an instance overrides this mesh with an alpha-masked material, mark BLAS non-opaque.
-        if let Some(ov) = obj.material_override {
-            let idx = ov.min(mat_cap) as usize;
-            if *mat_is_alpha.get(idx).unwrap_or(&false) {
-                meshes[blas_idx].opaque = false;
-            }
-        }
+        visible_objs.push(oi);
+        mesh_ref_count[obj.mesh_idx] += 1;
     }
 
-    // Second pass: build per-instance descriptors and hardware TLAS masks.
-    let mut tlas_instances = Vec::with_capacity(scene.objects.len());
-    let mut gpu_instances = Vec::with_capacity(scene.objects.len());
-    let mut any_alpha = false;
-    let mut any_trans = false;
-
-    for obj in &scene.objects {
-        if !obj.visible || (obj.is_collision_hull && !include_hulls) || obj.lod_level != lod_level {
-            continue;
+    // Compute per-mesh intrinsic alpha/transmissive flags once.
+    let mut mesh_flags_cache: Vec<Option<(bool, bool)>> = vec![None; scene.meshes.len()];
+    let mut get_mesh_flags = |mesh_idx: usize| -> (bool, bool) {
+        if let Some(f) = mesh_flags_cache[mesh_idx] {
+            return f;
         }
-        let Some(blas_idx) = mesh_to_blas.get(obj.mesh_idx).copied().flatten() else {
-            continue;
-        };
-        let desc = meshes[blas_idx];
+        let mesh = &scene.meshes[mesh_idx];
+        let mut m_alpha = false;
+        let mut m_trans = false;
+        if mesh.tri_materials.is_empty() {
+            m_alpha = *mat_is_alpha.first().unwrap_or(&false);
+            m_trans = *mat_is_trans.first().unwrap_or(&false);
+        } else {
+            for &mi in &mesh.tri_materials {
+                let idx = mi.min(mat_cap) as usize;
+                if *mat_is_alpha.get(idx).unwrap_or(&false) {
+                    m_alpha = true;
+                }
+                if *mat_is_trans.get(idx).unwrap_or(&false) {
+                    m_trans = true;
+                }
+                if m_alpha && m_trans {
+                    break;
+                }
+            }
+        }
+        mesh_flags_cache[mesh_idx] = Some((m_alpha, m_trans));
+        (m_alpha, m_trans)
+    };
+
+    // 2. Bucket single-use objects by `(mask, has_normals, has_tangents)` to coalesce `>= 4` into static BLASes.
+    let can_pack_16 = mat_cap < 65_535 && visible_objs.len() * 2 < 65_535;
+    let mut static_buckets: std::collections::BTreeMap<(u32, bool, bool), Vec<usize>> =
+        std::collections::BTreeMap::new();
+    let mut obj_info: Vec<(usize, bool, bool, u32, bool, bool)> = Vec::with_capacity(visible_objs.len());
+    for &oi in &visible_objs {
+        let obj = &scene.objects[oi];
         let mesh = &scene.meshes[obj.mesh_idx];
+        let (m_alpha, m_trans) = get_mesh_flags(obj.mesh_idx);
         let (inst_alpha, inst_trans) = if let Some(ov) = obj.material_override {
             let idx = ov.min(mat_cap) as usize;
             (
@@ -325,11 +318,8 @@ pub fn plan_instanced_scene(
                 *mat_is_trans.get(idx).unwrap_or(&false),
             )
         } else {
-            (mesh_has_alpha[blas_idx], mesh_has_trans[blas_idx])
+            (m_alpha, m_trans)
         };
-        any_alpha |= inst_alpha;
-        any_trans |= inst_trans;
-
         let mask = match (inst_alpha, inst_trans, obj.casts_shadow) {
             (true, _, true) => MASK_ALPHA_SHADOW,
             (true, _, false) => MASK_ALPHA_NOSHADOW,
@@ -338,12 +328,84 @@ pub fn plan_instanced_scene(
             (false, false, true) => MASK_OPAQUE_SHADOW,
             (false, false, false) => MASK_OPAQUE_NOSHADOW,
         };
-
-        let m = obj.transform.cols;
-        // Normal transform = transpose(inv_transform) 3×3: row_i of transpose(inv) = col_i of inv.
-        let inv = obj.inv_transform.cols;
         let has_normals = mesh.normals.len() == mesh.positions.len();
         let has_tangents = mesh.tangents.len() == mesh.positions.len();
+        obj_info.push((oi, inst_alpha, inst_trans, mask, has_normals, has_tangents));
+        // Coalesce small/medium single-use static objects (`<= 50k` tris each); leave mega-meshes
+        // as individual BLASes so the GPU BVH builder can construct them concurrently.
+        if can_pack_16 && mesh_ref_count[obj.mesh_idx] == 1 && mesh.indices.len() <= 50_000 {
+            static_buckets.entry((mask, has_normals, has_tangents)).or_default().push(oi);
+        }
+    }
+
+    let mut is_coalesced_obj = vec![false; scene.objects.len()];
+    let mut coalesced_groups: Vec<((u32, bool, bool), Vec<usize>)> = Vec::new();
+    for (key, objs) in static_buckets {
+        if objs.len() >= 4 {
+            for &oi in &objs {
+                is_coalesced_obj[oi] = true;
+            }
+            coalesced_groups.push((key, objs));
+        }
+    }
+
+    let mut meshes: Vec<BlasMeshDesc> = Vec::new();
+    let mut pack_slices: Vec<MeshPackSlice> = Vec::new();
+    let mut tlas_instances: Vec<TlasInstanceDesc> = Vec::with_capacity(visible_objs.len());
+    let mut gpu_instances: Vec<GpuInstance> = Vec::with_capacity(visible_objs.len());
+    let mut total_verts = 0usize;
+    let mut total_tris = 0usize;
+    let mut any_alpha = false;
+    let mut any_trans = false;
+
+    // 3. Emit normal 2-level instanced BLASes & TLAS instances for non-coalesced objects.
+    let mut mesh_to_blas: Vec<Option<usize>> = vec![None; scene.meshes.len()];
+    for &(oi, inst_alpha, inst_trans, mask, has_normals, has_tangents) in &obj_info {
+        if is_coalesced_obj[oi] {
+            continue;
+        }
+        let obj = &scene.objects[oi];
+        let mesh = &scene.meshes[obj.mesh_idx];
+        let blas_idx = if let Some(bi) = mesh_to_blas[obj.mesh_idx] {
+            bi
+        } else {
+            let bi = meshes.len();
+            mesh_to_blas[obj.mesh_idx] = Some(bi);
+            let (m_alpha, _) = get_mesh_flags(obj.mesh_idx);
+            let vo = total_verts;
+            let to = total_tris;
+            meshes.push(BlasMeshDesc {
+                scene_mesh_idx: obj.mesh_idx,
+                vert_offset: vo,
+                vert_count: mesh.positions.len(),
+                tri_offset: to,
+                tri_count: mesh.indices.len(),
+                opaque: !m_alpha,
+            });
+            pack_slices.push(MeshPackSlice {
+                scene_mesh_idx: obj.mesh_idx,
+                static_obj_idx: None,
+                vert_offset: vo,
+                vert_count: mesh.positions.len(),
+                local_vert_base: 0,
+                tri_offset: to,
+                tri_count: mesh.indices.len(),
+                mat_override: None,
+                oid_slot: 0,
+            });
+            total_verts += mesh.positions.len();
+            total_tris += mesh.indices.len();
+            bi
+        };
+        if inst_alpha {
+            meshes[blas_idx].opaque = false;
+        }
+        any_alpha |= inst_alpha;
+        any_trans |= inst_trans;
+
+        let desc = meshes[blas_idx];
+        let m = obj.transform.cols;
+        let inv = obj.inv_transform.cols;
         let inst_flags = u32::from(has_normals)
             | (u32::from(has_tangents) << 1)
             | (u32::from(inst_alpha) << 2)
@@ -369,8 +431,84 @@ pub fn plan_instanced_scene(
         });
     }
 
+    // 4. Emit one coalesced static world-space BLAS per bucket (`>= 4` single-use objects).
+    // Append per-sub-object `packed_oid` records after `tlas_instances.len()` in `gpu_instances`.
+    let tlas_total_final = tlas_instances.len() + coalesced_groups.len();
+    let mut extra_oid_records: Vec<GpuInstance> = Vec::new();
+    for ((mask, has_normals, has_tangents), objs) in coalesced_groups {
+        let inst_alpha = mask == MASK_ALPHA_SHADOW || mask == MASK_ALPHA_NOSHADOW;
+        let inst_trans = mask == MASK_TRANS_SHADOW || mask == MASK_TRANS_NOSHADOW;
+        any_alpha |= inst_alpha;
+        any_trans |= inst_trans;
+
+        let blas_idx = meshes.len();
+        let batch_vo = total_verts;
+        let batch_to = total_tris;
+        let mut batch_vc = 0usize;
+        let mut batch_tc = 0usize;
+        for &oi in &objs {
+            let obj = &scene.objects[oi];
+            let mesh = &scene.meshes[obj.mesh_idx];
+            let oid_slot = (tlas_total_final + extra_oid_records.len()) as u32;
+            let shadow_flag = if obj.casts_shadow { 0 } else { 1u32 << 30 };
+            let packed_oid = obj.id | shadow_flag | if obj.is_shadow_catcher { 1u32 << 31 } else { 0 };
+            extra_oid_records.push(GpuInstance {
+                meta: [packed_oid, 0, 0, mask],
+                ..GpuInstance::default()
+            });
+            pack_slices.push(MeshPackSlice {
+                scene_mesh_idx: obj.mesh_idx,
+                static_obj_idx: Some(oi),
+                vert_offset: batch_vo + batch_vc,
+                vert_count: mesh.positions.len(),
+                local_vert_base: batch_vc as u32,
+                tri_offset: batch_to + batch_tc,
+                tri_count: mesh.indices.len(),
+                mat_override: obj.material_override.map(|v| v.min(mat_cap)),
+                oid_slot,
+            });
+            batch_vc += mesh.positions.len();
+            batch_tc += mesh.indices.len();
+        }
+        meshes.push(BlasMeshDesc {
+            scene_mesh_idx: usize::MAX,
+            vert_offset: batch_vo,
+            vert_count: batch_vc,
+            tri_offset: batch_to,
+            tri_count: batch_tc,
+            opaque: !inst_alpha,
+        });
+        total_verts += batch_vc;
+        total_tris += batch_tc;
+
+        // bit 4 (16u) signals merged static world-space BLAS: tri_mats packs (mat16 | oid_slot16<<16).
+        let inst_flags = u32::from(has_normals)
+            | (u32::from(has_tangents) << 1)
+            | (u32::from(inst_alpha) << 2)
+            | (u32::from(inst_trans) << 3)
+            | (1u32 << 4);
+        tlas_instances.push(TlasInstanceDesc {
+            transform: Mat4::IDENTITY,
+            blas_index: blas_idx as u32,
+            mask,
+            opaque: !inst_alpha,
+        });
+        gpu_instances.push(GpuInstance {
+            xform_r0: [1.0, 0.0, 0.0, 0.0],
+            xform_r1: [0.0, 1.0, 0.0, 0.0],
+            xform_r2: [0.0, 0.0, 1.0, 0.0],
+            nrm_r0: [1.0, 0.0, 0.0, f32::from_bits(batch_vo as u32)],
+            nrm_r1: [0.0, 1.0, 0.0, f32::from_bits(batch_to as u32)],
+            nrm_r2: [0.0, 0.0, 1.0, f32::from_bits(u32::MAX)],
+            meta: [0, inst_flags, blas_idx as u32, mask],
+        });
+    }
+    debug_assert_eq!(tlas_instances.len(), tlas_total_final);
+    gpu_instances.extend(extra_oid_records);
+
     InstancedScenePlan {
         meshes,
+        pack_slices,
         tlas_instances,
         gpu_instances,
         total_verts,
@@ -380,8 +518,8 @@ pub fn plan_instanced_scene(
     }
 }
 
-/// Fill unique local-space `GpuVertex`, `indices`, and `tri_mats` buffers in parallel across CPU cores.
-/// Zero matrix transforms per vertex, zero per-instance duplication!
+/// Fill unique local-space (instanced) and baked world-space (coalesced static) `GpuVertex`,
+/// `indices`, and `tri_mats` buffers in parallel across CPU cores.
 pub fn pack_unique_meshes_into(
     scene: &Scene,
     plan: &InstancedScenePlan,
@@ -397,20 +535,22 @@ pub fn pack_unique_meshes_into(
     const VERT_CHUNK: usize = 8192;
     struct VertChunk {
         scene_mesh_idx: usize,
+        static_obj_idx: Option<usize>,
         src_start: usize,
         count: usize,
         dst_offset: usize,
     }
     let mut v_chunks = Vec::new();
-    for m in &plan.meshes {
+    for s_desc in &plan.pack_slices {
         let mut s = 0usize;
-        while s < m.vert_count {
-            let c = (m.vert_count - s).min(VERT_CHUNK);
+        while s < s_desc.vert_count {
+            let c = (s_desc.vert_count - s).min(VERT_CHUNK);
             v_chunks.push(VertChunk {
-                scene_mesh_idx: m.scene_mesh_idx,
+                scene_mesh_idx: s_desc.scene_mesh_idx,
+                static_obj_idx: s_desc.static_obj_idx,
                 src_start: s,
                 count: c,
-                dst_offset: m.vert_offset + s,
+                dst_offset: s_desc.vert_offset + s,
             });
             s += c;
         }
@@ -427,52 +567,105 @@ pub fn pack_unique_meshes_into(
         let dst = unsafe {
             std::slice::from_raw_parts_mut((vp as *mut GpuVertex).add(ch.dst_offset), ch.count)
         };
-        for k in 0..ch.count {
-            let vi = ch.src_start + k;
-            let p = mesh.positions[vi];
-            let uv = if has_uv { mesh.uvs[vi] } else { Vec2::ZERO };
-            let n_oct = if has_n { oct_encode_snorm16x2(mesh.normals[vi]) } else { 0 };
-            let (t_oct, t_sign) = if has_t {
-                let tv = mesh.tangents[vi];
-                (
-                    oct_encode_snorm16x2(Vec3::new(tv[0], tv[1], tv[2])),
-                    u32::from(tv[3] < 0.0),
-                )
-            } else {
-                (0, 0)
-            };
-            dst[k] = GpuVertex {
-                pos_u: [p.x, p.y, p.z, uv.x],
-                attr: [n_oct, uv.y.to_bits(), t_oct, t_sign],
-            };
+        if let Some(oi) = ch.static_obj_idx {
+            let obj = &scene.objects[oi];
+            let xform = obj.transform;
+            let inv = obj.inv_transform;
+            for k in 0..ch.count {
+                let vi = ch.src_start + k;
+                let p = xform.transform_point(mesh.positions[vi]);
+                let uv = if has_uv { mesh.uvs[vi] } else { Vec2::ZERO };
+                let n_oct = if has_n {
+                    oct_encode_snorm16x2(Mat4::transform_normal_with_inv(inv, mesh.normals[vi]))
+                } else {
+                    0
+                };
+                let (t_oct, t_sign) = if has_t {
+                    let tv = mesh.tangents[vi];
+                    let wt = xform.transform_vector(Vec3::new(tv[0], tv[1], tv[2])).normalize();
+                    (oct_encode_snorm16x2(wt), u32::from(tv[3] < 0.0))
+                } else {
+                    (0, 0)
+                };
+                dst[k] = GpuVertex {
+                    pos_u: [p.x, p.y, p.z, uv.x],
+                    attr: [n_oct, uv.y.to_bits(), t_oct, t_sign],
+                };
+            }
+        } else {
+            for k in 0..ch.count {
+                let vi = ch.src_start + k;
+                let p = mesh.positions[vi];
+                let uv = if has_uv { mesh.uvs[vi] } else { Vec2::ZERO };
+                let n_oct = if has_n { oct_encode_snorm16x2(mesh.normals[vi]) } else { 0 };
+                let (t_oct, t_sign) = if has_t {
+                    let tv = mesh.tangents[vi];
+                    (
+                        oct_encode_snorm16x2(Vec3::new(tv[0], tv[1], tv[2])),
+                        u32::from(tv[3] < 0.0),
+                    )
+                } else {
+                    (0, 0)
+                };
+                dst[k] = GpuVertex {
+                    pos_u: [p.x, p.y, p.z, uv.x],
+                    attr: [n_oct, uv.y.to_bits(), t_oct, t_sign],
+                };
+            }
         }
     });
 
-    // Copy indices and per-triangle materials in parallel per unique mesh.
+    // Copy indices and per-triangle materials in parallel across fixed-size triangle chunks
+    // so large mega-meshes scale across all CPU cores too.
+    const TRI_CHUNK: usize = 16_384;
+    struct TriChunk {
+        slice_idx: usize,
+        src_start: usize,
+        count: usize,
+    }
+    let mut t_chunks = Vec::with_capacity(plan.pack_slices.len());
+    for (si, s_desc) in plan.pack_slices.iter().enumerate() {
+        let mut s = 0usize;
+        while s < s_desc.tri_count {
+            let c = (s_desc.tri_count - s).min(TRI_CHUNK);
+            t_chunks.push(TriChunk { slice_idx: si, src_start: s, count: c });
+            s += c;
+        }
+    }
     let ip = indices_out.as_mut_ptr() as usize;
     let mp = tri_mats_out.as_mut_ptr() as usize;
-    parallel_for_chunks(plan.meshes.len(), |mi| {
-        let desc = &plan.meshes[mi];
-        let mesh = &scene.meshes[desc.scene_mesh_idx];
-        let max_v = desc.vert_count.saturating_sub(1) as u32;
-        // SAFETY: Each mesh owns a disjoint `[desc.tri_offset .. desc.tri_offset + desc.tri_count)` slice.
+    parallel_for_chunks(t_chunks.len(), |ci| {
+        let ch = &t_chunks[ci];
+        let s_desc = &plan.pack_slices[ch.slice_idx];
+        let mesh = &scene.meshes[s_desc.scene_mesh_idx];
+        let max_v = s_desc.vert_count.saturating_sub(1) as u32;
+        let v_base = s_desc.local_vert_base;
+        let is_static = s_desc.static_obj_idx.is_some();
+        let oid_hi = s_desc.oid_slot << 16;
+        let dst_tri_off = s_desc.tri_offset + ch.src_start;
+        // SAFETY: Chunks partition `[0..plan.total_tris)` disjointly.
         let (idx_dst, mat_dst) = unsafe {
             (
                 std::slice::from_raw_parts_mut(
-                    (ip as *mut u32).add(desc.tri_offset * 3),
-                    desc.tri_count * 3,
+                    (ip as *mut u32).add(dst_tri_off * 3),
+                    ch.count * 3,
                 ),
                 std::slice::from_raw_parts_mut(
-                    (mp as *mut u32).add(desc.tri_offset),
-                    desc.tri_count,
+                    (mp as *mut u32).add(dst_tri_off),
+                    ch.count,
                 ),
             )
         };
-        for (ti, &[a, b, c]) in mesh.indices.iter().enumerate() {
-            idx_dst[ti * 3] = a.min(max_v);
-            idx_dst[ti * 3 + 1] = b.min(max_v);
-            idx_dst[ti * 3 + 2] = c.min(max_v);
-            mat_dst[ti] = mesh.tri_materials.get(ti).copied().unwrap_or(0).min(mat_cap);
+        let tris = &mesh.indices[ch.src_start..ch.src_start + ch.count];
+        for (k, &[a, b, c]) in tris.iter().enumerate() {
+            idx_dst[k * 3] = v_base + a.min(max_v);
+            idx_dst[k * 3 + 1] = v_base + b.min(max_v);
+            idx_dst[k * 3 + 2] = v_base + c.min(max_v);
+            let ti = ch.src_start + k;
+            let mat = s_desc
+                .mat_override
+                .unwrap_or_else(|| mesh.tri_materials.get(ti).copied().unwrap_or(0).min(mat_cap));
+            mat_dst[k] = if is_static { (mat & 0xFFFF) | oid_hi } else { mat };
         }
     });
 }
@@ -720,17 +913,20 @@ pub fn pack_scene_metadata_only(
         }
     }
 
-    // 4. Environment
+    // 4. Environment (disable redundant 2D CDF NEE for constant/solid or pitch-black skies!)
     let mut sh_l2 = [[0.0f32; 4]; 9];
     for i in 0..9 {
         sh_l2[i] = [env.sh_l2[i].x, env.sh_l2[i].y, env.sh_l2[i].z, 0.0];
     }
+    let skip_env_nee = matches!(scene.env.preset, jolteon_ir::EnvPreset::Solid(_))
+        || env.pixels.iter().all(|p| p.luminance() <= 1e-5);
+    let env_tw = if skip_env_nee { 0.0f32 } else { env.total_weight };
     let env_header = GpuEnvHeader {
         sh_l2,
         dims: [
             env.width as u32,
             env.height as u32,
-            env.total_weight.to_bits(),
+            env_tw.to_bits(),
             env.rotation_rad.to_bits(),
         ],
         mip_info: [0; 4],

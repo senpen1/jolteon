@@ -91,8 +91,10 @@ impl RenderAudit {
             self.y_p05, self.y_p50, self.y_p95, self.black_pct, self.blown_pct, self.stdev,
             self.noise_p95, self.converged_pct
         );
-        let _ = writeln!(s, "objs({}):", self.objects.len());
-        for o in &self.objects {
+        const MAX_SUMMARY_OBJS: usize = 8;
+        const MAX_SUMMARY_LIGHTS: usize = 8;
+
+        let write_obj_line = |s: &mut String, o: &ObjectInspect| {
             if o.visible_px == 0 {
                 if let Some(ref occ) = o.occluder {
                     let _ = writeln!(s, "  {}: OCCLUDED (vis=0% behind={occ})", o.name);
@@ -111,10 +113,83 @@ impl RenderAudit {
                     o.dom_hex
                 );
             }
+        };
+
+        let _ = writeln!(s, "objs({}):", self.objects.len());
+        if self.objects.len() <= MAX_SUMMARY_OBJS {
+            for o in &self.objects {
+                write_obj_line(&mut s, o);
+            }
+        } else {
+            // Keep summary compact (~250-350 tokens) even on 1,000+ object scenes:
+            // surface occluded heroes first (up to 4), then top visible objects by pixel coverage.
+            let mut chosen: Vec<usize> = Vec::with_capacity(MAX_SUMMARY_OBJS);
+            for (i, o) in self.objects.iter().enumerate() {
+                if o.is_hero && o.visible_px == 0 && o.occluder.is_some() {
+                    chosen.push(i);
+                    if chosen.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            let mut by_vis: Vec<usize> = (0..self.objects.len())
+                .filter(|i| !chosen.contains(i))
+                .collect();
+            by_vis.sort_by(|&a, &b| {
+                self.objects[b]
+                    .visible_px
+                    .cmp(&self.objects[a].visible_px)
+                    .then_with(|| a.cmp(&b))
+            });
+            for i in by_vis {
+                if chosen.len() >= MAX_SUMMARY_OBJS {
+                    break;
+                }
+                chosen.push(i);
+            }
+            for &i in &chosen {
+                write_obj_line(&mut s, &self.objects[i]);
+            }
+            let mut vis_more = 0usize;
+            let mut occ_more = 0usize;
+            let mut off_more = 0usize;
+            for (i, o) in self.objects.iter().enumerate() {
+                if chosen.contains(&i) {
+                    continue;
+                }
+                if o.visible_px > 0 {
+                    vis_more += 1;
+                } else if o.occluder.is_some() {
+                    occ_more += 1;
+                } else {
+                    off_more += 1;
+                }
+            }
+            let hidden = self.objects.len() - chosen.len();
+            let _ = writeln!(
+                s,
+                "  ... (+{hidden} more: {vis_more} visible, {occ_more} occluded, {off_more} off_screen)"
+            );
         }
+
         let _ = write!(s, "lights({}):", self.light_shares.len() + 1);
-        for (name, pct) in &self.light_shares {
-            let _ = write!(s, " {name}={:.0}%", pct * 100.0);
+        if self.light_shares.len() <= MAX_SUMMARY_LIGHTS {
+            for (name, pct) in &self.light_shares {
+                let _ = write!(s, " {name}={:.0}%", pct * 100.0);
+            }
+        } else {
+            let mut ranked: Vec<usize> = (0..self.light_shares.len()).collect();
+            ranked.sort_by(|&a, &b| {
+                self.light_shares[b]
+                    .1
+                    .total_cmp(&self.light_shares[a].1)
+                    .then_with(|| a.cmp(&b))
+            });
+            for &i in ranked.iter().take(MAX_SUMMARY_LIGHTS) {
+                let (ref name, pct) = self.light_shares[i];
+                let _ = write!(s, " {name}={:.0}%", pct * 100.0);
+            }
+            let _ = write!(s, " (+{} more)", self.light_shares.len() - MAX_SUMMARY_LIGHTS);
         }
         let _ = writeln!(s, " env={:.0}% (shadow_cov={:.0}%)", self.env_share * 100.0, self.shadow_cov_pct);
         if !self.failures.is_empty() {
@@ -155,6 +230,10 @@ pub fn audit_render_no_bvh(
     elapsed_ms: f64,
 ) -> RenderAudit {
     let acc = collect_audit_accum(scene, buf, rgba8);
+    if !cfg.strict {
+        return acc.finalize_with_raycast(scene, cfg, elapsed_ms, |_| None);
+    }
+    let mesh_aabbs = compute_mesh_local_aabbs(scene);
     let obj_bounds: Vec<(usize, jolteon_ir::Aabb)> = scene
         .objects
         .iter()
@@ -164,28 +243,158 @@ pub fn audit_render_no_bvh(
                 && (!obj.is_collision_hull || cfg.include_collision_hulls)
                 && obj.lod_level == cfg.lod_level
         })
-        .filter_map(|(oi, _)| {
-            let b = scene.object_bounds(oi);
+        .filter_map(|(oi, obj)| {
+            let b = transform_local_aabb(*mesh_aabbs.get(obj.mesh_idx)?, obj.transform);
             b.is_valid().then_some((oi, b))
         })
         .collect();
-    acc.finalize_with_raycast(scene, cfg, elapsed_ms, |ray| {
+    acc.finalize_with_raycast_aabbs(scene, &mesh_aabbs, cfg, elapsed_ms, |ray| {
         raycast_scene_direct(scene, &obj_bounds, ray)
     })
+}
+
+#[inline]
+fn transform_local_aabb(local: jolteon_ir::Aabb, xform: jolteon_ir::Mat4) -> jolteon_ir::Aabb {
+    if !local.is_valid() {
+        return jolteon_ir::Aabb::EMPTY;
+    }
+    let mut out = jolteon_ir::Aabb::EMPTY;
+    for ix in 0..2 {
+        let x = if ix == 0 { local.min.x } else { local.max.x };
+        for iy in 0..2 {
+            let y = if iy == 0 { local.min.y } else { local.max.y };
+            for iz in 0..2 {
+                let z = if iz == 0 { local.min.z } else { local.max.z };
+                out.grow_point(xform.transform_point(Vec3::new(x, y, z)));
+            }
+        }
+    }
+    out
+}
+
+fn compute_mesh_local_aabbs(scene: &Scene) -> Vec<jolteon_ir::Aabb> {
+    let n = scene.meshes.len();
+    let mut out = vec![jolteon_ir::Aabb::EMPTY; n];
+    if n == 0 {
+        return out;
+    }
+    let total_verts: usize = scene.meshes.iter().map(|m| m.positions.len()).sum();
+    if total_verts < 32_768 || n == 1 {
+        for (mi, mesh) in scene.meshes.iter().enumerate() {
+            let mut b = jolteon_ir::Aabb::EMPTY;
+            for &p in &mesh.positions {
+                b.grow_point(p);
+            }
+            out[mi] = b;
+        }
+        return out;
+    }
+    let out_ptr = out.as_mut_ptr() as usize;
+    crate::sampler::parallel_for_chunks(n, |mi| {
+        let mut b = jolteon_ir::Aabb::EMPTY;
+        for &p in &scene.meshes[mi].positions {
+            b.grow_point(p);
+        }
+        // SAFETY: Each mesh index `mi` exclusively writes `out[mi]`.
+        unsafe {
+            *(out_ptr as *mut jolteon_ir::Aabb).add(mi) = b;
+        }
+    });
+    out
 }
 
 fn collect_audit_accum(scene: &Scene, buf: &RenderBuffers, rgba8: &[u8]) -> StreamingAuditAccum {
     let w = buf.width as usize;
     let h = buf.height as usize;
     let mut acc = StreamingAuditAccum::new(buf.width, buf.height, scene.lights.len());
-    for y in 0..h {
-        let off = y * w;
-        acc.push_row(
-            y,
-            &buf.beauty[off..off + w],
-            &rgba8[off * 4..(off + w) * 4],
-            &buf.obj_id[off..off + w],
-        );
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let use_par = w * h >= 32_768 && h >= 16;
+    #[cfg(target_arch = "wasm32")]
+    let use_par = false;
+
+    if !use_par {
+        for y in 0..h {
+            let off = y * w;
+            acc.push_row(
+                y,
+                &buf.beauty[off..off + w],
+                &rgba8[off * 4..(off + w) * 4],
+                &buf.obj_id[off..off + w],
+            );
+        }
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let max_oid = scene
+                .objects
+                .iter()
+                .map(|o| o.id)
+                .max()
+                .unwrap_or(0)
+                .min(DENSE_OID_LIMIT - 1) as usize;
+            let n_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(2, 8)
+                .min(h);
+            let rows_per = (h + n_workers - 1) / n_workers;
+            let mut partials: Vec<StreamingAuditAccum> = Vec::with_capacity(n_workers);
+            for _ in 0..n_workers {
+                let mut p = StreamingAuditAccum::new(buf.width, buf.height, 0);
+                if max_oid > 0 {
+                    p.obj_dense.resize(max_oid + 1, ObjAccum::EMPTY);
+                }
+                partials.push(p);
+            }
+            let beauty = &buf.beauty;
+            let obj_id = &buf.obj_id;
+            let mut exact_hash = 0xcbf2_9ce4_8422_2325u64;
+            std::thread::scope(|s| {
+                // Compute the exact sequential FNV-1a beauty hash concurrently with row-strip stats.
+                let hash_handle = s.spawn(move || {
+                    let mut h_val = 0xcbf2_9ce4_8422_2325u64;
+                    for &c in beauty {
+                        let qr = (crate::postfx::fast_linear_to_srgb(c.x.clamp(0.0, 1.0)) * 255.0) as u8;
+                        let qg = (crate::postfx::fast_linear_to_srgb(c.y.clamp(0.0, 1.0)) * 255.0) as u8;
+                        let qb = (crate::postfx::fast_linear_to_srgb(c.z.clamp(0.0, 1.0)) * 255.0) as u8;
+                        h_val ^= qr as u64;
+                        h_val = h_val.wrapping_mul(0x1000_0000_01b3);
+                        h_val ^= qg as u64;
+                        h_val = h_val.wrapping_mul(0x1000_0000_01b3);
+                        h_val ^= qb as u64;
+                        h_val = h_val.wrapping_mul(0x1000_0000_01b3);
+                    }
+                    h_val
+                });
+
+                for (ti, part) in partials.iter_mut().enumerate() {
+                    let y0 = ti * rows_per;
+                    let y1 = (y0 + rows_per).min(h);
+                    if y0 >= y1 {
+                        continue;
+                    }
+                    s.spawn(move || {
+                        for y in y0..y1 {
+                            let off = y * w;
+                            part.push_row_no_hash(
+                                y,
+                                &beauty[off..off + w],
+                                &rgba8[off * 4..(off + w) * 4],
+                                &obj_id[off..off + w],
+                            );
+                        }
+                    });
+                }
+                if let Ok(hv) = hash_handle.join() {
+                    exact_hash = hv;
+                }
+            });
+            acc.hash = exact_hash;
+            for p in partials {
+                acc.merge_from(p);
+            }
+        }
     }
     for (dst, &src) in acc.light_energy.iter_mut().zip(&buf.light_energy) {
         *dst = src as f64;
@@ -701,6 +910,56 @@ pub fn probe_audit(
     }
 }
 
+const DENSE_OID_LIMIT: u32 = 65_536;
+
+#[derive(Clone, Copy)]
+struct ObjAccum {
+    px: u32,
+    border: u32,
+    uv: [f32; 4], // min_u, min_v, max_u, max_v
+    rgb: [u64; 3],
+}
+
+impl ObjAccum {
+    const EMPTY: Self = Self {
+        px: 0,
+        border: 0,
+        uv: [1.0, 1.0, 0.0, 0.0],
+        rgb: [0, 0, 0],
+    };
+
+    #[inline(always)]
+    fn add_px(&mut self, u: f32, v: f32, on_border: bool, r8: u8, g8: u8, b8: u8) {
+        self.px += 1;
+        if on_border {
+            self.border += 1;
+        }
+        if u < self.uv[0] { self.uv[0] = u; }
+        if v < self.uv[1] { self.uv[1] = v; }
+        if u > self.uv[2] { self.uv[2] = u; }
+        if v > self.uv[3] { self.uv[3] = v; }
+        self.rgb[0] += r8 as u64;
+        self.rgb[1] += g8 as u64;
+        self.rgb[2] += b8 as u64;
+    }
+
+    #[inline(always)]
+    fn merge(&mut self, other: &Self) {
+        if other.px == 0 {
+            return;
+        }
+        self.px += other.px;
+        self.border += other.border;
+        if other.uv[0] < self.uv[0] { self.uv[0] = other.uv[0]; }
+        if other.uv[1] < self.uv[1] { self.uv[1] = other.uv[1]; }
+        if other.uv[2] > self.uv[2] { self.uv[2] = other.uv[2]; }
+        if other.uv[3] > self.uv[3] { self.uv[3] = other.uv[3]; }
+        self.rgb[0] += other.rgb[0];
+        self.rgb[1] += other.rgb[1];
+        self.rgb[2] += other.rgb[2];
+    }
+}
+
 /// Constant-memory (`~12 KB`) streaming 9-invariant `--strict` audit accumulator for tiled 4K/8K renders.
 /// Uses a 1024-bin perceptual luminance histogram and streaming FNV-1a hash instead of O(W×H) temporary buffers.
 pub struct StreamingAuditAccum {
@@ -714,10 +973,8 @@ pub struct StreamingAuditAccum {
     sum_y: f64,
     sum_y2: f64,
     hash: u64,
-    px_count: HashMap<u32, u32>,
-    border_count: HashMap<u32, u32>,
-    uv_minmax: HashMap<u32, [f32; 4]>,
-    col_sum: HashMap<u32, [f64; 3]>,
+    obj_dense: Vec<ObjAccum>,
+    obj_sparse: HashMap<u32, ObjAccum>,
     pub light_energy: Vec<f64>,
     pub env_energy: f64,
     pub shadow_hits: u64,
@@ -739,10 +996,8 @@ impl StreamingAuditAccum {
             sum_y: 0.0,
             sum_y2: 0.0,
             hash: 0xcbf2_9ce4_8422_2325,
-            px_count: HashMap::new(),
-            border_count: HashMap::new(),
-            uv_minmax: HashMap::new(),
-            col_sum: HashMap::new(),
+            obj_dense: Vec::new(),
+            obj_sparse: HashMap::new(),
             light_energy: vec![0.0; num_lights],
             env_energy: 0.0,
             shadow_hits: 0,
@@ -752,26 +1007,75 @@ impl StreamingAuditAccum {
         }
     }
 
+    #[inline(always)]
+    fn obj_slot_mut(&mut self, oid: u32) -> &mut ObjAccum {
+        if oid < DENSE_OID_LIMIT {
+            let idx = oid as usize;
+            if idx >= self.obj_dense.len() {
+                let new_len = (idx + 1).next_power_of_two().min(DENSE_OID_LIMIT as usize);
+                self.obj_dense.resize(new_len, ObjAccum::EMPTY);
+            }
+            &mut self.obj_dense[idx]
+        } else {
+            self.obj_sparse.entry(oid).or_insert(ObjAccum::EMPTY)
+        }
+    }
+
+    #[inline]
+    fn obj_slot(&self, oid: u32) -> Option<&ObjAccum> {
+        if oid < DENSE_OID_LIMIT {
+            self.obj_dense.get(oid as usize).filter(|o| o.px > 0)
+        } else {
+            self.obj_sparse.get(&oid).filter(|o| o.px > 0)
+        }
+    }
+
+    fn merge_from(&mut self, other: Self) {
+        self.total_px += other.total_px;
+        self.nan_count += other.nan_count;
+        for (d, s) in self.lum_hist.iter_mut().zip(other.lum_hist.iter()) {
+            *d += *s;
+        }
+        self.black_cnt += other.black_cnt;
+        self.blown_cnt += other.blown_cnt;
+        self.sum_y += other.sum_y;
+        self.sum_y2 += other.sum_y2;
+        if other.obj_dense.len() > self.obj_dense.len() {
+            self.obj_dense.resize(other.obj_dense.len(), ObjAccum::EMPTY);
+        }
+        for (d, s) in self.obj_dense.iter_mut().zip(other.obj_dense.iter()) {
+            d.merge(s);
+        }
+        for (oid, s) in other.obj_sparse {
+            self.obj_sparse.entry(oid).or_insert(ObjAccum::EMPTY).merge(&s);
+        }
+    }
+
     /// Accumulate one rendered scanline (`y` in `0..h`) into all 9 oracle invariants in O(W) time and O(1) RAM.
     pub fn push_row(&mut self, y: usize, beauty_row: &[Vec3], rgba_row: &[u8], obj_id_row: &[u32]) {
-        let w = self.w;
-        let inv_w = 1.0 / w.max(1) as f32;
-        let v = y as f32 / self.h.max(1) as f32;
-        let on_border_y = y == 0 || y + 1 == self.h;
-
         let mut hash = self.hash;
-        for x in 0..w {
-            let c = beauty_row[x];
-            if !c.is_finite() {
-                self.nan_count += 1;
-            }
+        for &c in &beauty_row[..self.w] {
             let qr = (crate::postfx::fast_linear_to_srgb(c.x.clamp(0.0, 1.0)) * 255.0) as u8;
             let qg = (crate::postfx::fast_linear_to_srgb(c.y.clamp(0.0, 1.0)) * 255.0) as u8;
             let qb = (crate::postfx::fast_linear_to_srgb(c.z.clamp(0.0, 1.0)) * 255.0) as u8;
             hash ^= qr as u64; hash = hash.wrapping_mul(0x1000_0000_01b3);
             hash ^= qg as u64; hash = hash.wrapping_mul(0x1000_0000_01b3);
             hash ^= qb as u64; hash = hash.wrapping_mul(0x1000_0000_01b3);
+        }
+        self.hash = hash;
+        self.push_row_no_hash(y, beauty_row, rgba_row, obj_id_row);
+    }
 
+    fn push_row_no_hash(&mut self, y: usize, beauty_row: &[Vec3], rgba_row: &[u8], obj_id_row: &[u32]) {
+        let w = self.w;
+        let inv_w = 1.0 / w.max(1) as f32;
+        let v = y as f32 / self.h.max(1) as f32;
+        let on_border_y = y == 0 || y + 1 == self.h;
+
+        for x in 0..w {
+            if !beauty_row[x].is_finite() {
+                self.nan_count += 1;
+            }
             let r8 = rgba_row[x * 4];
             let g8 = rgba_row[x * 4 + 1];
             let b8 = rgba_row[x * 4 + 2];
@@ -789,23 +1093,11 @@ impl StreamingAuditAccum {
 
             let oid = obj_id_row[x];
             if oid != 0 {
-                *self.px_count.entry(oid).or_insert(0) += 1;
-                if on_border_y || x == 0 || x + 1 == w {
-                    *self.border_count.entry(oid).or_insert(0) += 1;
-                }
+                let on_border = on_border_y || x == 0 || x + 1 == w;
                 let u = x as f32 * inv_w;
-                let mm = self.uv_minmax.entry(oid).or_insert([1.0, 1.0, 0.0, 0.0]);
-                if u < mm[0] { mm[0] = u; }
-                if v < mm[1] { mm[1] = v; }
-                if u > mm[2] { mm[2] = u; }
-                if v > mm[3] { mm[3] = v; }
-                let cs = self.col_sum.entry(oid).or_insert([0.0; 3]);
-                cs[0] += r8 as f64;
-                cs[1] += g8 as f64;
-                cs[2] += b8 as f64;
+                self.obj_slot_mut(oid).add_px(u, v, on_border, r8, g8, b8);
             }
         }
-        self.hash = hash;
         self.total_px += w as u64;
     }
 
@@ -832,6 +1124,21 @@ impl StreamingAuditAccum {
     fn finalize_with_raycast<F>(
         self,
         scene: &Scene,
+        cfg: &RenderConfig,
+        elapsed_ms: f64,
+        closest_hit: F,
+    ) -> RenderAudit
+    where
+        F: Fn(&Ray) -> Option<(f32, usize)>,
+    {
+        let mesh_aabbs = compute_mesh_local_aabbs(scene);
+        self.finalize_with_raycast_aabbs(scene, &mesh_aabbs, cfg, elapsed_ms, closest_hit)
+    }
+
+    fn finalize_with_raycast_aabbs<F>(
+        self,
+        scene: &Scene,
+        mesh_aabbs: &[jolteon_ir::Aabb],
         cfg: &RenderConfig,
         elapsed_ms: f64,
         closest_hit: F,
@@ -902,7 +1209,15 @@ impl StreamingAuditAccum {
         let mut hero_uv_min = [1.0f32; 2];
         let mut hero_uv_max = [0.0f32; 2];
 
-        let hero_total_b = scene.hero_bounds(cfg.include_collision_hulls, cfg.lod_level);
+        let mut hero_total_b = jolteon_ir::Aabb::EMPTY;
+        for obj in &scene.objects {
+            if !obj.visible || !obj.is_hero || (obj.is_collision_hull && !cfg.include_collision_hulls) || obj.lod_level != cfg.lod_level {
+                continue;
+            }
+            if let Some(&lb) = mesh_aabbs.get(obj.mesh_idx) {
+                hero_total_b.grow_aabb(transform_local_aabb(lb, obj.transform));
+            }
+        }
         let cp = scene.camera.pos;
         let is_interior = hero_total_b.is_valid()
             && cp.x > hero_total_b.min.x && cp.x < hero_total_b.max.x
@@ -914,11 +1229,14 @@ impl StreamingAuditAccum {
         } else { 1.0 };
         let mut pending_occluded: Vec<(String, String, bool, f32)> = Vec::new();
 
-        for (oi, obj) in scene.objects.iter().enumerate() {
+        for obj in &scene.objects {
             if !obj.visible || (obj.is_collision_hull && !cfg.include_collision_hulls) || obj.lod_level != cfg.lod_level {
                 continue;
             }
-            let b = scene.object_bounds(oi);
+            let b = mesh_aabbs
+                .get(obj.mesh_idx)
+                .map(|&lb| transform_local_aabb(lb, obj.transform))
+                .unwrap_or(jolteon_ir::Aabb::EMPTY);
             let mut p_min = [1.0f32, 1.0];
             let mut p_max = [0.0f32, 0.0];
             let mut any_proj = false;
@@ -945,18 +1263,18 @@ impl StreamingAuditAccum {
             let proj_px = if any_proj {
                 ((p_max[0] - p_min[0]).max(0.0) * w as f32 * (p_max[1] - p_min[1]).max(0.0) * h as f32 * 0.55) as u32
             } else { 0 };
-            let vis_px = self.px_count.get(&obj.id).copied().unwrap_or(0);
-            let b_px = self.border_count.get(&obj.id).copied().unwrap_or(0);
-            let mm = self.uv_minmax.get(&obj.id).copied().unwrap_or([p_min[0], p_min[1], p_max[0], p_max[1]]);
+            let slot = self.obj_slot(obj.id);
+            let vis_px = slot.map_or(0, |s| s.px);
+            let b_px = slot.map_or(0, |s| s.border);
+            let mm = slot.map_or([p_min[0], p_min[1], p_max[0], p_max[1]], |s| s.uv);
             let fill_u = (mm[2] - mm[0]).max(0.0);
             let fill_v = (mm[3] - mm[1]).max(0.0);
             let vis_ratio = if proj_px > 0 { (vis_px as f32 / proj_px as f32).min(1.0) } else if vis_px > 0 { 1.0 } else { 0.0 };
 
-            let dom_hex = if vis_px > 0 {
-                let cs = self.col_sum.get(&obj.id).copied().unwrap_or([0.0; 3]);
-                let r = (cs[0] / vis_px as f64).clamp(0.0, 255.0) as u8;
-                let g = (cs[1] / vis_px as f64).clamp(0.0, 255.0) as u8;
-                let bl = (cs[2] / vis_px as f64).clamp(0.0, 255.0) as u8;
+            let dom_hex = if let Some(s) = slot {
+                let r = (s.rgb[0] as f64 / vis_px as f64).clamp(0.0, 255.0) as u8;
+                let g = (s.rgb[1] as f64 / vis_px as f64).clamp(0.0, 255.0) as u8;
+                let bl = (s.rgb[2] as f64 / vis_px as f64).clamp(0.0, 255.0) as u8;
                 format!("#{r:02x}{g:02x}{bl:02x}")
             } else {
                 "#000000".into()
@@ -1037,9 +1355,9 @@ impl StreamingAuditAccum {
             }
         }
 
-        // 7. FURNACE_OK
-        let furnace_range = white_furnace_check();
-        if furnace_range.0 < 0.97 || furnace_range.1 > 1.01 {
+        // 7. FURNACE_OK (43k-sample BSDF self-test; only needed under `--strict`)
+        let furnace_range = if cfg.strict { white_furnace_check() } else { (1.0, 1.0) };
+        if cfg.strict && (furnace_range.0 < 0.97 || furnace_range.1 > 1.01) {
             failures.push(format!("FURNACE_OK: BSDF energy conservation violated ({:.3}..{:.3})", furnace_range.0, furnace_range.1));
         }
 
@@ -1081,5 +1399,72 @@ impl StreamingAuditAccum {
             shadow_cov_pct,
             elapsed_ms,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_summary_caps_large_object_and_light_lists_while_surfacing_occluded_hero() {
+        let mut objects = Vec::new();
+        for i in 0..500u32 {
+            objects.push(ObjectInspect {
+                id: i + 1,
+                name: format!("prop_{i:03}"),
+                is_hero: false,
+                uv_min: [0.1, 0.1],
+                uv_max: [0.2, 0.2],
+                fill_u: 0.1,
+                fill_v: 0.1,
+                visible_px: if i < 200 { i + 1 } else { 0 },
+                projected_px: 100,
+                vis_ratio: if i < 200 { 1.0 } else { 0.0 },
+                border_px: 0,
+                dom_hex: "#808080".into(),
+                occluder: None,
+            });
+        }
+        objects[420].name = "hero_widget".into();
+        objects[420].is_hero = true;
+        objects[420].occluder = Some("blocker_wall".into());
+
+        let light_shares: Vec<(String, f32)> = (0..15)
+            .map(|i| (format!("L{i}"), if i == 12 { 0.7 } else { 0.01 }))
+            .collect();
+        let audit = RenderAudit {
+            strict_pass: false,
+            failures: vec![],
+            hash: 0xdead_beef,
+            cam_clear_m: 1.5,
+            cam_inside: false,
+            nan_count: 0,
+            clip_border_px: 0,
+            y_p05: 0.1,
+            y_p50: 0.4,
+            y_p95: 0.8,
+            stdev: 0.2,
+            black_pct: 1.0,
+            blown_pct: 0.0,
+            furnace_range: (1.0, 1.0),
+            noise_p95: 0.01,
+            converged_pct: 99.0,
+            objects,
+            light_shares,
+            env_share: 0.16,
+            shadow_cov_pct: 50.0,
+            elapsed_ms: 12.3,
+        };
+        let scene = Scene::default();
+        let cfg = RenderConfig::default();
+        let summary = audit.format_summary(&scene, &cfg);
+        assert!(summary.contains("objs(500):"), "{summary}");
+        assert!(summary.contains("hero_widget: OCCLUDED (vis=0% behind=blocker_wall)"), "{summary}");
+        assert!(summary.contains("prop_199:"), "{summary}");
+        assert!(summary.contains("(+492 more:"), "{summary}");
+        assert!(summary.contains("L12=70%"), "{summary}");
+        assert!(summary.contains("(+7 more)"), "{summary}");
+        assert!(summary.lines().count() <= 16, "summary too long:\n{summary}");
     }
 }

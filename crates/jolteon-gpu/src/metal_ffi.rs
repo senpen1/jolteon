@@ -4,7 +4,9 @@
 #![cfg(target_os = "macos")]
 
 use crate::upload::{BlasMeshDesc, TlasInstanceDesc};
+use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 pub type Id = *mut c_void;
@@ -122,6 +124,119 @@ unsafe fn nserror_to_string(err: Id) -> String {
     if err.is_null() { return "unknown Metal error".into(); }
     let desc = msg0_id(err, sel("localizedDescription"));
     nsstring_to_rust(desc)
+}
+
+unsafe fn nsurl_file_path(path: &Path) -> Option<Id> {
+    let s = path.to_str()?;
+    let cls = objc_getClass(c"NSURL".as_ptr());
+    if cls.is_null() {
+        return None;
+    }
+    let url = msg1_id(cls, sel("fileURLWithPath:"), nsstring(s));
+    (!url.is_null()).then_some(url)
+}
+
+fn shader_cache_path(device_name: &str, msl_src: &str) -> Option<PathBuf> {
+    let base = if let Some(dir) = std::env::var_os("JOLTEON_SHADER_CACHE_DIR").filter(|s| !s.is_empty()) {
+        PathBuf::from(dir)
+    } else if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        PathBuf::from(home).join("Library/Caches/jolteon")
+    } else {
+        std::env::temp_dir().join("jolteon")
+    };
+    let mut key = Vec::with_capacity(device_name.len() + 1 + msl_src.len());
+    key.extend_from_slice(device_name.as_bytes());
+    key.push(0);
+    key.extend_from_slice(msl_src.as_bytes());
+    let h = jolteon_ir::fnv1a_64(&key);
+    Some(base.join(format!("metal_v1_{h:016x}.mtlarc")))
+}
+
+struct MetalBinaryArchive {
+    raw: Id,
+    path: PathBuf,
+    dirty: Cell<bool>,
+}
+
+impl MetalBinaryArchive {
+    fn open(device: Id, path: PathBuf) -> Option<Self> {
+        let _pool = AutoreleasePool::new();
+        // SAFETY: Valid Obj-C classes and selectors on macOS 11+ Metal runtime.
+        unsafe {
+            let desc_cls = objc_getClass(c"MTLBinaryArchiveDescriptor".as_ptr());
+            if desc_cls.is_null() {
+                return None;
+            }
+            let new_arch: extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
+                std::mem::transmute(objc_msgSend as *const c_void);
+
+            // First try loading an existing on-disk archive if present.
+            if path.is_file() {
+                if let Some(url) = nsurl_file_path(&path) {
+                    let desc = msg0_id(msg0_id(desc_cls, sel("alloc")), sel("init"));
+                    if !desc.is_null() {
+                        msg1_void(desc, sel("setUrl:"), url);
+                        let mut err: Id = ptr::null_mut();
+                        let raw = new_arch(device, sel("newBinaryArchiveWithDescriptor:error:"), desc, &mut err);
+                        msg0_void(desc, sel("release"));
+                        if !raw.is_null() {
+                            return Some(Self { raw, path, dirty: Cell::new(false) });
+                        }
+                    }
+                }
+            }
+
+            // Create a fresh empty binary archive for populating newly compiled PSOs.
+            let desc = msg0_id(msg0_id(desc_cls, sel("alloc")), sel("init"));
+            if desc.is_null() {
+                return None;
+            }
+            let mut err: Id = ptr::null_mut();
+            let raw = new_arch(device, sel("newBinaryArchiveWithDescriptor:error:"), desc, &mut err);
+            msg0_void(desc, sel("release"));
+            if raw.is_null() {
+                return None;
+            }
+            Some(Self { raw, path, dirty: Cell::new(false) })
+        }
+    }
+
+    fn flush(&self) {
+        if !self.dirty.replace(false) {
+            return;
+        }
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let tmp = self.path.with_extension(format!("mtlarc.tmp.{}", std::process::id()));
+        let _pool = AutoreleasePool::new();
+        // SAFETY: Valid MTLBinaryArchive object and file NSURL.
+        let ok = unsafe {
+            let Some(url) = nsurl_file_path(&tmp) else {
+                return;
+            };
+            let mut err: Id = ptr::null_mut();
+            let ser: extern "C" fn(Id, Sel, Id, *mut Id) -> u8 =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            ser(self.raw, sel("serializeToURL:error:"), url, &mut err) != 0
+        };
+        if ok {
+            let _ = std::fs::rename(&tmp, &self.path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+impl Drop for MetalBinaryArchive {
+    fn drop(&mut self) {
+        self.flush();
+        // SAFETY: Owned Metal object created via `newBinaryArchiveWithDescriptor:error:`.
+        unsafe { msg0_void(self.raw, sel("release")); }
+    }
 }
 
 pub struct AutoreleasePool(*mut c_void);
@@ -413,6 +528,10 @@ impl MetalDevice {
 
     pub fn new_library_with_source(&self, msl_src: &str) -> Result<MetalLibrary, String> {
         let _pool = AutoreleasePool::new();
+        let dev_name = self.name();
+        let archive = shader_cache_path(&dev_name, msl_src)
+            .and_then(|p| MetalBinaryArchive::open(self.raw, p));
+        // SAFETY: Valid Metal device and UTF-8 MSL source string.
         unsafe {
             let src_ns = nsstring(msl_src);
             let mut err: Id = ptr::null_mut();
@@ -428,27 +547,85 @@ impl MetalDevice {
             if lib.is_null() {
                 return Err(format!("Metal shader compile failed: {}", nserror_to_string(err)));
             }
-            Ok(MetalLibrary { raw: lib })
+            Ok(MetalLibrary { raw: lib, archive })
         }
     }
 
     pub fn new_compute_pipeline(&self, lib: &MetalLibrary, fn_name: &str) -> Result<MetalComputePipeline, String> {
         let _pool = AutoreleasePool::new();
+        // SAFETY: Valid Metal device, library, and Obj-C selectors.
         unsafe {
             let name_ns = nsstring(fn_name);
             let func = msg1_id(lib.raw, sel("newFunctionWithName:"), name_ns);
             if func.is_null() {
                 return Err(format!("Metal: shader function '{fn_name}' not found"));
             }
+
+            let mut pso: Id = ptr::null_mut();
             let mut err: Id = ptr::null_mut();
-            let f: extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
-                std::mem::transmute(objc_msgSend as *const c_void);
-            let pso = f(
-                self.raw,
-                sel("newComputePipelineStateWithFunction:error:"),
-                func,
-                &mut err,
-            );
+
+            if let Some(ref arch) = lib.archive {
+                let pdesc_cls = objc_getClass(c"MTLComputePipelineDescriptor".as_ptr());
+                let nsarray_cls = objc_getClass(c"NSArray".as_ptr());
+                if !pdesc_cls.is_null() && !nsarray_cls.is_null() {
+                    let pdesc = msg0_id(msg0_id(pdesc_cls, sel("alloc")), sel("init"));
+                    if !pdesc.is_null() {
+                        msg1_void(pdesc, sel("setComputeFunction:"), func);
+                        let arr = msg1_id(nsarray_cls, sel("arrayWithObject:"), arch.raw);
+                        msg1_void(pdesc, sel("setBinaryArchives:"), arr);
+
+                        let new_pso_desc: extern "C" fn(Id, Sel, Id, usize, *mut Id, *mut Id) -> Id =
+                            std::mem::transmute(objc_msgSend as *const c_void);
+                        // First probe binary archive with MTLPipelineOptionFailOnBinaryArchiveMiss (1 << 2).
+                        let mut miss_err: Id = ptr::null_mut();
+                        pso = new_pso_desc(
+                            self.raw,
+                            sel("newComputePipelineStateWithDescriptor:options:reflection:error:"),
+                            pdesc,
+                            1 << 2,
+                            ptr::null_mut(),
+                            &mut miss_err,
+                        );
+                        if pso.is_null() {
+                            // Cache miss: compile normally, then record into the binary archive for future runs.
+                            pso = new_pso_desc(
+                                self.raw,
+                                sel("newComputePipelineStateWithDescriptor:options:reflection:error:"),
+                                pdesc,
+                                0,
+                                ptr::null_mut(),
+                                &mut err,
+                            );
+                            if !pso.is_null() {
+                                let add_fn: extern "C" fn(Id, Sel, Id, *mut Id) -> u8 =
+                                    std::mem::transmute(objc_msgSend as *const c_void);
+                                let mut add_err: Id = ptr::null_mut();
+                                if add_fn(
+                                    arch.raw,
+                                    sel("addComputePipelineFunctionsWithDescriptor:error:"),
+                                    pdesc,
+                                    &mut add_err,
+                                ) != 0
+                                {
+                                    arch.dirty.set(true);
+                                }
+                            }
+                        }
+                        msg0_void(pdesc, sel("release"));
+                    }
+                }
+            }
+
+            if pso.is_null() && err.is_null() {
+                let f: extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                pso = f(
+                    self.raw,
+                    sel("newComputePipelineStateWithFunction:error:"),
+                    func,
+                    &mut err,
+                );
+            }
             msg0_void(func, sel("release"));
             if pso.is_null() {
                 return Err(format!("Metal pipeline '{fn_name}' failed: {}", nserror_to_string(err)));
@@ -466,6 +643,7 @@ impl Drop for MetalDevice {
 
 pub struct MetalLibrary {
     raw: Id,
+    archive: Option<MetalBinaryArchive>,
 }
 
 impl Drop for MetalLibrary {

@@ -261,6 +261,10 @@ inline float3 inst_xform_normal(GpuInstance inst, float3 n) {
 }
 
 inline uint resolve_mat_idx(GpuInstance inst, uint prim_id, device const uint* tri_mats) {
+    if ((inst.meta.y & 16u) != 0u) {
+        uint tri_off = as_type<uint>(inst.nrm_r1.w);
+        return tri_mats[tri_off + prim_id] & 0xFFFFu;
+    }
     uint ov = as_type<uint>(inst.nrm_r2.w);
     if (ov != 0xFFFFFFFFu) return ov;
     uint tri_off = as_type<uint>(inst.nrm_r1.w);
@@ -330,6 +334,22 @@ inline float4 sample_tex_bilinear(
     float4 c01 = fetch_texel(base, w, ix0, iy1, is_srgb, pixels);
     float4 c11 = fetch_texel(base, w, ix1, iy1, is_srgb, pixels);
     return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+inline float4 sample_tex_nearest(
+    int tex_id,
+    float2 uv,
+    device const GpuTexDesc* descs,
+    device const uchar* pixels
+) {
+    if (tex_id < 0) return float4(1.0f);
+    GpuTexDesc d = descs[tex_id];
+    if (d.width == 0u || d.height == 0u) return float4(1.0f);
+    float u = uv.x - floor(uv.x);
+    float v = uv.y - floor(uv.y);
+    uint ix = min(uint(u * float(d.width)), d.width - 1u);
+    uint iy = min(uint(v * float(d.height)), d.height - 1u);
+    return fetch_texel(d.offset, d.width, ix, iy, d.is_srgb & 1u, pixels);
 }
 
 // ── Metal 3 Native 2-Level Hardware BVH Intersector (`MTLInstanceAccelerationStructure`) ──
@@ -453,7 +473,8 @@ inline bool hw_occluded(
     float3 o,
     float3 d,
     float t_min,
-    float t_max
+    float t_max,
+    uint ray_mask = MASK_ALL_SHADOW
 ) {
     ray r;
     r.origin = o;
@@ -466,10 +487,21 @@ inline bool hw_occluded(
     inter.force_opacity(forced_opacity::opaque);
     if (!has_alpha_mask) {
         inter.accept_any_intersection(true);
-        return inter.intersect(r, accel, MASK_ALL_SHADOW).type != intersection_type::none;
+        return inter.intersect(r, accel, ray_mask).type != intersection_type::none;
     }
+    // Two-stage mask-aware reject: solid blockers terminate on first hit without looping over opaque geometry.
+    uint solid_mask = ray_mask & (MASK_OPAQUE_SHADOW | MASK_TRANS_SHADOW);
+    if (solid_mask != 0u) {
+        inter.accept_any_intersection(true);
+        if (inter.intersect(r, accel, solid_mask).type != intersection_type::none) {
+            return true;
+        }
+    }
+    uint alpha_mask = ray_mask & MASK_ALPHA_SHADOW;
+    if (alpha_mask == 0u) return false;
+    inter.accept_any_intersection(false);
     for (int s = 0; s < 8; ++s) {
-        auto res = inter.intersect(r, accel, MASK_ALL_SHADOW);
+        auto res = inter.intersect(r, accel, alpha_mask);
         if (res.type != intersection_type::triangle) return false;
         if (tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
             return true;
@@ -699,7 +731,8 @@ inline Surface resolve_surface(
     device const GpuMaterial* mats,
     device const GpuTexDesc* tex_descs,
     device const uchar* tex_pixels,
-    device const uint4* shader_ops
+    device const uint4* shader_ops,
+    uint bounce = 0u
 ) {
     GpuInstance inst = instances[hit.inst_id];
     uint vert_off = as_type<uint>(inst.nrm_r0.w);
@@ -711,8 +744,11 @@ inline Surface resolve_surface(
 
     float wb = max(1.0f - hit.u - hit.v, 0.0f);
     float3 pos = ray_o + ray_d * hit.t;
-    float3 e1 = inst_xform_dir(inst, v1.pos_u.xyz - v0.pos_u.xyz);
-    float3 e2 = inst_xform_dir(inst, v2.pos_u.xyz - v0.pos_u.xyz);
+    bool is_static = (inst.meta.y & 16u) != 0u;
+    float3 de1 = v1.pos_u.xyz - v0.pos_u.xyz;
+    float3 de2 = v2.pos_u.xyz - v0.pos_u.xyz;
+    float3 e1 = is_static ? de1 : inst_xform_dir(inst, de1);
+    float3 e2 = is_static ? de2 : inst_xform_dir(inst, de2);
     float l1 = length(e1), l2 = length(e2);
     float3 gc = (l1 > 1e-18f && l2 > 1e-18f) ? cross(e1 / l1, e2 / l2) : float3(0.0f);
     float gl = length(gc);
@@ -725,7 +761,8 @@ inline Surface resolve_surface(
         float3 n0 = decode_oct_u32(v0.attr.x);
         float3 n1 = decode_oct_u32(v1.attr.x);
         float3 n2 = decode_oct_u32(v2.attr.x);
-        float3 n_w = inst_xform_normal(inst, n0 * wb + n1 * hit.u + n2 * hit.v);
+        float3 n_loc = n0 * wb + n1 * hit.u + n2 * hit.v;
+        float3 n_w = is_static ? n_loc : inst_xform_normal(inst, n_loc);
         float nl = length(n_w);
         if (nl > 1e-6f) {
             n = n_w / nl;
@@ -737,8 +774,16 @@ inline Surface resolve_surface(
     float2 uv2 = float2(v2.pos_u.w, as_type<float>(v2.attr.y));
     float2 uv = uv0 * wb + uv1 * hit.u + uv2 * hit.v;
 
-    uint mat_idx = resolve_mat_idx(inst, hit.prim_id, tri_mats);
-    uint packed_oid = inst.meta.x;
+    uint mat_idx;
+    uint packed_oid;
+    if (is_static) {
+        uint pm = tri_mats[tri_off + hit.prim_id];
+        mat_idx = pm & 0xFFFFu;
+        packed_oid = instances[pm >> 16u].meta.x;
+    } else {
+        mat_idx = resolve_mat_idx(inst, hit.prim_id, tri_mats);
+        packed_oid = inst.meta.x;
+    }
     GpuMaterial m = mats[mat_idx];
     uv = apply_uv_xform(uv, m.uv_xform, m.alpha_uv_rot.z);
 
@@ -768,30 +813,40 @@ inline Surface resolve_surface(
     sp.shadow_catcher = (packed_oid & 0x80000000u) != 0u;
     sp.front = front;
 
+    bool fast_tex = (bounce >= 2u);
     if (m.tex_ids_a.x >= 0) {
-        sp.base_color *= sample_tex_bilinear(m.tex_ids_a.x, uv, tex_descs, tex_pixels).xyz;
+        float4 bc = fast_tex
+            ? sample_tex_nearest(m.tex_ids_a.x, uv, tex_descs, tex_pixels)
+            : sample_tex_bilinear(m.tex_ids_a.x, uv, tex_descs, tex_pixels);
+        sp.base_color *= bc.xyz;
     }
     if (m.tex_ids_a.y >= 0) {
-        float4 mr = sample_tex_bilinear(m.tex_ids_a.y, uv, tex_descs, tex_pixels);
+        float4 mr = fast_tex
+            ? sample_tex_nearest(m.tex_ids_a.y, uv, tex_descs, tex_pixels)
+            : sample_tex_bilinear(m.tex_ids_a.y, uv, tex_descs, tex_pixels);
         sp.roughness = clamp(sp.roughness * mr.y, 0.02f, 1.0f);
         sp.metalness = clamp(sp.metalness * mr.z, 0.0f, 1.0f);
     }
-    if (m.tex_ids_a.w >= 0) {
+    if (bounce == 0u && m.tex_ids_a.w >= 0) {
         float occ = sample_tex_bilinear(m.tex_ids_a.w, uv, tex_descs, tex_pixels).x;
         sp.baked_ao = mix(1.0f, occ, m.tex_ids_b.z);
     }
     int em_id = int(as_type<uint>(m.tex_ids_b.x));
     if (em_id >= 0) {
-        sp.emission *= sample_tex_bilinear(em_id, uv, tex_descs, tex_pixels).xyz;
+        float4 em = fast_tex
+            ? sample_tex_nearest(em_id, uv, tex_descs, tex_pixels)
+            : sample_tex_bilinear(em_id, uv, tex_descs, tex_pixels);
+        sp.emission *= em.xyz;
     }
-    if (m.tex_ids_a.z >= 0) {
+    if (m.tex_ids_a.z >= 0 && (bounce == 0u || (bounce == 1u && sp.roughness < 0.35f))) {
         float3 tan_w = float3(1.0f, 0.0f, 0.0f);
         float t_sign = 1.0f;
         if ((inst.meta.y & 2u) != 0u) {
             float3 t0 = decode_oct_u32(v0.attr.z);
             float3 t1 = decode_oct_u32(v1.attr.z);
             float3 t2 = decode_oct_u32(v2.attr.z);
-            tan_w = inst_xform_dir(inst, t0 * wb + t1 * hit.u + t2 * hit.v);
+            float3 t_loc = t0 * wb + t1 * hit.u + t2 * hit.v;
+            tan_w = is_static ? t_loc : inst_xform_dir(inst, t_loc);
             t_sign = (v0.attr.w != 0u) ? -1.0f : 1.0f;
         }
         float twl = length(tan_w);
@@ -1015,6 +1070,28 @@ inline uint pick_light_cdf(device const GpuLight* lights, uint n_lights, float u
     return lo;
 }
 
+inline float light_proxy_weight(GpuLight l, float3 pos, float3 n) {
+    int kind = int(l.pos_kind.w + 0.5f);
+    float pick_p = max(l.cdf_info.x, 1e-6f);
+    float col_l = max(luma(l.color_sy.xyz), 1e-5f);
+    if (kind == 0) {
+        float ndl = max(dot(n, normalize(-l.dir_power.xyz)), 0.02f);
+        return (col_l * ndl) / pick_p;
+    }
+    float3 to_l = l.pos_kind.xyz - pos;
+    float d2 = max(dot(to_l, to_l), 1e-4f);
+    float inv_d = rsqrt(d2);
+    float3 dir = to_l * inv_d;
+    if (kind <= 2) {
+        float ndl = max(dot(n, dir), 0.02f);
+        return (col_l * ndl) / ((d2 + l.profile.w) * pick_p);
+    }
+    float area = (kind == 4) ? max(l.color_sy.w, 1e-4f) : max(l.up_sx.w * l.color_sy.w, 1e-4f);
+    float ndl = max(dot(n, dir), 0.08f);
+    float cos_l = max(dot(-dir, l.dir_power.xyz), 0.05f);
+    return (col_l * area * ndl * cos_l) / ((d2 + area) * pick_p);
+}
+
 inline float3 shadow_transmittance(instance_acceleration_structure accel, uint flags,
                                    device const GpuVertex* verts, device const uint* tri_indices,
                                    device const uint* tri_mats, device const GpuInstance* instances,
@@ -1023,14 +1100,19 @@ inline float3 shadow_transmittance(instance_acceleration_structure accel, uint f
                                    float3 o, float3 d, float max_t) {
     bool masked = (flags & 2u) != 0u;
     if ((flags & 1u) == 0u) {
-        return hw_occluded(accel, masked, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t) ? 0.0f : 1.0f;
+        return hw_occluded(accel, masked, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_ALL_SHADOW) ? 0.0f : 1.0f;
     }
-    // Single-pass traversal: unoccluded rays miss in 1 trace, opaque instances reject via meta bit3 with zero material fetch.
+    // Stage 1: Fast any-hit reject against pure opaque blockers (skips closest-hit traversal on 80-95% of shadow rays).
+    if (hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_OPAQUE_SHADOW)) {
+        return float3(0.0f);
+    }
+    // Stage 2: Only traverse transmissive (and alpha-masked) instances if no opaque blocker hit.
+    uint rem_mask = MASK_TRANS_SHADOW | (masked ? MASK_ALPHA_SHADOW : 0u);
     float3 transmission = 1.0f;
     float min_t = 1e-4f;
     for (uint step = 0u; step < 8u; ++step) {
         HitInfo hit;
-        if (!hw_closest(accel, masked, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, min_t, max_t, hit, true)) return transmission;
+        if (!hw_closest(accel, masked, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, min_t, max_t, hit, true, rem_mask)) return transmission;
         GpuInstance inst = instances[hit.inst_id];
         if ((inst.meta.y & 8u) == 0u) return float3(0.0f);
         GpuMaterial m = mats[resolve_mat_idx(inst, hit.prim_id, tri_mats)];
@@ -1211,7 +1293,7 @@ kernel void kernel_realtime(
         float2 u = float2(rng_f32(rng), rng_f32(rng));
         if (sample_gpu_light(lights[li], sp.pos, u, wi, ldist, lrad, lpdf, is_d, tex_descs, tex_pixels)) {
             float ndl = dot(sp.n, wi);
-            if (ndl > 1e-4f) {
+            if (ndl > 1e-4f && max(max(lrad.x, lrad.y), lrad.z) * ndl > 1e-3f) {
                 sh_den += 1.0f;
                 bool occ = hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, 1e-4f, ldist - 1e-4f);
                 if (!occ) {
@@ -1429,7 +1511,8 @@ kernel void kernel_pathtrace(
                 }
                 if (!mesh_hit) {
                     float3 er = eval_env_dir(ray_d, *env_hdr, env_pix);
-                    float3 c = (bounce == 0u || last_delta)
+                    float env_tw = as_type<float>(env_hdr->dims.z);
+                    float3 c = (bounce == 0u || last_delta || env_tw <= 1e-6f)
                         ? (thru * er)
                         : (thru * er * power_heuristic(last_pdf, env_pdf_dir(ray_d, *env_hdr, env_pix)));
                     c = clamp_path(c, bounce, fp.path_clamp);
@@ -1442,7 +1525,7 @@ kernel void kernel_pathtrace(
                 }
 
                 if (pass == 0u && bounce == 0u) sample_hit_surf = true;
-                Surface sp = resolve_surface(hit, ray_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops);
+                Surface sp = resolve_surface(hit, ray_o, ray_d, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, shader_ops, bounce);
                 if (!sp.front && sp.transmission_depth > 1e-4f && sp.trans_w > 0.01f) {
                     thru *= pow(clamp(sp.trans_col, 0.01f, 1.0f), float3(hit.t / sp.transmission_depth));
                 }
@@ -1499,10 +1582,29 @@ kernel void kernel_pathtrace(
                 if (bounce == max_b && fp.path_clamp.z == 0.0f) break;
 
                 float3 sh_o = sp.pos + sp.geom_n * 2e-4f;
+                uint shadow_flags = (bounce >= 2u) ? (fp.opts.x & ~1u) : fp.opts.x;
 
-                // Direct Analytical Light NEE via Power-Weighted CDF (O(log L), 0 extra live registers)
+                // Direct Analytical Light NEE: Zero-register 4-candidate light-index RIS at bounce 0 (>2 lights), Power-CDF otherwise
                 if (n_lights > 0u) {
                     uint li = pick_light_cdf(lights, n_lights, rng_f32(rng));
+                    float ris_mul = 1.0f;
+                    if (bounce == 0u && n_lights > 2u) {
+                        uint ris_m = min(n_lights, 4u);
+                        float win_w = light_proxy_weight(lights[li], sh_o, sp.n);
+                        float w_sum = win_w;
+                        for (uint c_i = 1u; c_i < ris_m; ++c_i) {
+                            uint cand = pick_light_cdf(lights, n_lights, rng_f32(rng));
+                            float cw = light_proxy_weight(lights[cand], sh_o, sp.n);
+                            w_sum += cw;
+                            if (rng_f32(rng) * w_sum <= cw) {
+                                li = cand;
+                                win_w = cw;
+                            }
+                        }
+                        if (win_w > 1e-9f) {
+                            ris_mul = (w_sum / float(ris_m)) / win_w;
+                        }
+                    }
                     float l_pick_pdf = lights[li].cdf_info.x;
                     float3 wi, lrad;
                     float ldist, lpdf;
@@ -1513,12 +1615,12 @@ kernel void kernel_pathtrace(
                             float3 fd, fs;
                             eval_bsdf_pbr_split(sp, wo, wi, fd, fs);
                             float3 f = fd + fs;
-                            float p_src = lpdf * l_pick_pdf;
-                            float3 scale_l = thru * lrad * (ndl / max(p_src, 1e-6f));
+                            float p_src = max(lpdf * l_pick_pdf, 1e-6f);
+                            float3 scale_l = thru * lrad * ((ndl * ris_mul) / p_src);
                             float3 unocc = f * scale_l;
                             if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
                                 sh_tests_f += 1.0f;
-                                float3 tr = shadow_transmittance(accel, fp.opts.x, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, ldist - 1e-4f);
+                                float3 tr = shadow_transmittance(accel, shadow_flags, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, ldist - 1e-4f);
                                 if (any(tr > 0.0f)) {
                                     scale_l *= tr;
                                     float w_mis = is_d ? 1.0f : power_heuristic(p_src, eval_bsdf_pdf_pbr(sp, wo, wi));
@@ -1554,7 +1656,7 @@ kernel void kernel_pathtrace(
                         float3 scale_e = thru * erad * (ndl / epdf);
                         float3 unocc = f * scale_e;
                         if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
-                            float3 tr = shadow_transmittance(accel, fp.opts.x, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi_e, 1e6f);
+                            float3 tr = shadow_transmittance(accel, shadow_flags, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi_e, 1e6f);
                             if (any(tr > 0.0f)) {
                                 scale_e *= tr;
                                 float w_mis = power_heuristic(epdf, eval_bsdf_pdf_pbr(sp, wo, wi_e));
@@ -1647,11 +1749,14 @@ kernel void kernel_pathtrace(
                     ray_o = sp.pos + sp.geom_n * 2e-4f;
                 }
 
-                // Unbiased Russian Roulette at bounce >= 2
-                if (bounce >= 2u) {
-                    float p_surv = clamp(max(max(thru.x, thru.y), thru.z), 0.05f, 0.95f);
-                    if (rng_f32(rng) > p_surv) break;
-                    thru *= (1.0f / p_surv);
+                // Unbiased Russian Roulette at bounce >= 1 when throughput drops below 0.95 (keeps mirrors/glass intact)
+                if (bounce >= 1u) {
+                    float max_thru = max(max(thru.x, thru.y), thru.z);
+                    if (bounce >= 2u || max_thru < 0.95f) {
+                        float p_surv = clamp(max_thru, 0.05f, 0.95f);
+                        if (rng_f32(rng) > p_surv) break;
+                        thru *= (1.0f / p_surv);
+                    }
                 }
                 ray_d = wi;
                 t_min = 1e-4f;

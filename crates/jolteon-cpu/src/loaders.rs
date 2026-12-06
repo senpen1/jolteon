@@ -312,7 +312,13 @@ fn load_gltf_bytes(
 
 enum BinSource<'a> {
     Slices(&'a [&'a [u8]]),
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), unix))]
+    GlbFile {
+        file: std::fs::File,
+        bin_off: u64,
+        bin_len: usize,
+    },
+    #[cfg(all(not(target_arch = "wasm32"), not(unix)))]
     GlbFile {
         file: std::sync::Mutex<std::fs::File>,
         bin_off: u64,
@@ -342,7 +348,17 @@ impl<'a> BinSource<'a> {
                     None
                 }
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), unix))]
+            BinSource::GlbFile { file, bin_off, bin_len } => {
+                use std::os::unix::fs::FileExt;
+                if buf_i != 0 || off + len > *bin_len {
+                    return None;
+                }
+                let mut buf = vec![0u8; len];
+                file.read_exact_at(&mut buf, *bin_off + off as u64).ok()?;
+                Some(std::borrow::Cow::Owned(buf))
+            }
+            #[cfg(all(not(target_arch = "wasm32"), not(unix)))]
             BinSource::GlbFile { file, bin_off, bin_len } => {
                 use std::io::{Read, Seek, SeekFrom};
                 if buf_i != 0 || off + len > *bin_len {
@@ -408,6 +424,9 @@ pub(crate) fn load_glb_file(scene: &mut Scene, path: &std::path::Path, alias: &s
     let json_str = std::str::from_utf8(&jb).map_err(|_| "glb: invalid utf8 JSON")?;
     let root = parse_json(json_str)?;
     drop(jb);
+    #[cfg(unix)]
+    let src = BinSource::GlbFile { file: f, bin_off, bin_len };
+    #[cfg(not(unix))]
     let src = BinSource::GlbFile { file: std::sync::Mutex::new(f), bin_off, bin_len };
     load_gltf_core(scene, &root, &src, path.parent(), alias)
 }
@@ -554,17 +573,9 @@ fn load_gltf_core<'a>(
         if images.len() <= 1 {
             for img_i in 0..images.len() { decode_one(img_i); }
         } else {
-            // Bound concurrent full-res PNG/JPEG inflate buffers to at most 4 on heavy texture
-            // payloads (>2 MB) so peak RSS stays controlled while utilizing multiple CPU cores.
-            let total_img_bytes: usize = img_sources.iter().map(|s| match s {
-                ImgSource::BufRange(_, _, len) => *len,
-                ImgSource::Owned(b) => b.len(),
-                ImgSource::File(p) => std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0),
-                ImgSource::None => 0,
-            }).sum();
             let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-            let max_workers = if total_img_bytes > 2_000_000 { 4 } else { 8 };
-            let threads = avail.min(max_workers).min(images.len());
+            // Leave 1 core free so concurrent Metal/Vulkan shader compilation isn't starved.
+            let threads = avail.saturating_sub(1).clamp(1, 6).min(images.len());
             if threads <= 1 {
                 for img_i in 0..images.len() { decode_one(img_i); }
             } else {
@@ -781,79 +792,34 @@ fn load_gltf_core<'a>(
         mat_map.push(scene.add_material(mat));
     }
 
-    // Helper to read typed accessor slices on demand from `bin_src` (zero full-file buffer for disk `.glb`!)
-    let read_accessor_f32 = |acc_idx: usize, comps: usize| -> Vec<f32> {
-        let Some(acc) = accessors.get(acc_idx) else { return Vec::new(); };
+    // Helper to fetch raw accessor byte span + (count, stride) with zero intermediate Vec<f32>/<u32> copies.
+    let fetch_accessor_raw = |acc_idx: usize, elem_bytes: usize| -> Option<(std::borrow::Cow<'_, [u8]>, usize, usize, usize)> {
+        let acc = accessors.get(acc_idx)?;
         let count = acc.get("count").and_then(|v| v.as_usize()).unwrap_or(0);
-        if count == 0 { return Vec::new(); }
-        let Some(bv_i) = acc.get("bufferView").and_then(|v| v.as_usize()) else { return Vec::new(); };
-        let Some(bv) = buffer_views.get(bv_i) else { return Vec::new(); };
+        if count == 0 { return None; }
+        let comp_type = acc.get("componentType").and_then(|v| v.as_usize()).unwrap_or(5126);
+        let bv_i = acc.get("bufferView").and_then(|v| v.as_usize())?;
+        let bv = buffer_views.get(bv_i)?;
         let buf_i = bv.get("buffer").and_then(|v| v.as_usize()).unwrap_or(0);
         let bv_off = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
         let acc_off = acc.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
-        let stride = bv.get("byteStride").and_then(|v| v.as_usize()).unwrap_or(comps * 4);
+        let stride = bv.get("byteStride").and_then(|v| v.as_usize()).unwrap_or(elem_bytes);
         let base = bv_off + acc_off;
-        let byte_len = (count - 1) * stride + comps * 4;
-        let Some(raw) = bin_src.read_range(buf_i, base, byte_len) else { return Vec::new(); };
-        let bin_slice: &[u8] = &raw;
-        let mut out = Vec::with_capacity(count * comps);
-        for k in 0..count {
-            let p = k * stride;
-            if p + comps * 4 > bin_slice.len() { break; }
-            for c in 0..comps {
-                let o = p + c * 4;
-                out.push(f32::from_le_bytes([bin_slice[o], bin_slice[o + 1], bin_slice[o + 2], bin_slice[o + 3]]));
-            }
-        }
-        out
+        let byte_len = (count - 1) * stride + elem_bytes;
+        let raw = bin_src.read_range(buf_i, base, byte_len)?;
+        Some((raw, count, stride, comp_type))
     };
 
-    let read_indices = |acc_idx: usize| -> Vec<u32> {
-        let Some(acc) = accessors.get(acc_idx) else { return Vec::new(); };
-        let count = acc.get("count").and_then(|v| v.as_usize()).unwrap_or(0);
-        if count == 0 { return Vec::new(); }
-        let comp_type = acc.get("componentType").and_then(|v| v.as_usize()).unwrap_or(5125);
-        let Some(bv_i) = acc.get("bufferView").and_then(|v| v.as_usize()) else { return Vec::new(); };
-        let Some(bv) = buffer_views.get(bv_i) else { return Vec::new(); };
-        let buf_i = bv.get("buffer").and_then(|v| v.as_usize()).unwrap_or(0);
-        let base = bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0)
-            + acc.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
-        let elem_bytes = match comp_type { 5121 => 1usize, 5123 => 2, _ => 4 };
-        let Some(raw) = bin_src.read_range(buf_i, base, count * elem_bytes) else { return Vec::new(); };
-        let bin_slice: &[u8] = &raw;
-        let mut out = Vec::with_capacity(count);
-        match comp_type {
-            5121 => { // u8
-                for k in 0..count { if k < bin_slice.len() { out.push(bin_slice[k] as u32); } }
-            }
-            5123 => { // u16
-                for k in 0..count {
-                    let o = k * 2;
-                    if o + 2 <= bin_slice.len() {
-                        out.push(u16::from_le_bytes([bin_slice[o], bin_slice[o + 1]]) as u32);
-                    }
-                }
-            }
-            _ => { // u32 (5125)
-                for k in 0..count {
-                    let o = k * 4;
-                    if o + 4 <= bin_slice.len() {
-                        out.push(u32::from_le_bytes([bin_slice[o], bin_slice[o + 1], bin_slice[o + 2], bin_slice[o + 3]]));
-                    }
-                }
-            }
-        }
-        out
-    };
-
-    // 3. Parse meshes
+    // 3. Parse meshes in parallel across CPU cores directly into Mesh buffers.
     let meshes_j = root.get("meshes").and_then(|v| v.as_arr()).unwrap_or(&[]);
-    let mut mesh_scene_ids: Vec<(usize, String)> = Vec::with_capacity(meshes_j.len());
-    for (mi, mj) in meshes_j.iter().enumerate() {
+    let parse_one_mesh = |mi: usize| -> (Mesh, String) {
+        let mj = &meshes_j[mi];
         let mname = mj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let mut mesh = Mesh { name: if mname.is_empty() { format!("{alias}_{mi}") } else { mname.clone() }, ..Mesh::default() };
+        let mut mesh = Mesh {
+            name: if mname.is_empty() { format!("{alias}_{mi}") } else { mname.clone() },
+            ..Mesh::default()
+        };
 
-        // Pre-compute exact vertex & triangle counts so Vecs never double on multi-million-tri assets!
         let prims = mj.get("primitives").and_then(|v| v.as_arr()).unwrap_or(&[]);
         let mut est_v = 0usize;
         let mut est_t = 0usize;
@@ -882,37 +848,69 @@ fn load_gltf_core<'a>(
         mesh.tri_materials.reserve_exact(est_t);
 
         let mut any_uv = false;
+        #[inline(always)]
+        fn f32_le(s: &[u8], o: usize) -> f32 {
+            f32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]])
+        }
         for prim in prims {
             let Some(attrs) = prim.get("attributes") else { continue };
             let Some(pos_acc) = attrs.get("POSITION").and_then(|v| v.as_usize()) else { continue };
-            let pos_raw = read_accessor_f32(pos_acc, 3);
-            let v_count = pos_raw.len() / 3;
+            let Some((pos_bytes, v_count, pos_stride, _)) = fetch_accessor_raw(pos_acc, 12) else { continue };
             if v_count == 0 { continue; }
-            let nrm_raw = attrs.get("NORMAL").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 3)).unwrap_or_default();
-            let uv_raw = attrs.get("TEXCOORD_0").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 2)).unwrap_or_default();
-            let tan_raw = attrs.get("TANGENT").and_then(|v| v.as_usize()).map(|a| read_accessor_f32(a, 4)).unwrap_or_default();
-            if !uv_raw.is_empty() { any_uv = true; }
+            let nrm_opt = attrs.get("NORMAL").and_then(|v| v.as_usize()).and_then(|a| fetch_accessor_raw(a, 12));
+            let uv_opt = attrs.get("TEXCOORD_0").and_then(|v| v.as_usize()).and_then(|a| fetch_accessor_raw(a, 8));
+            let tan_opt = attrs.get("TANGENT").and_then(|v| v.as_usize()).and_then(|a| fetch_accessor_raw(a, 16));
+            if uv_opt.is_some() { any_uv = true; }
 
             let base_v = mesh.positions.len() as u32;
+            let ps: &[u8] = &pos_bytes;
             for v in 0..v_count {
-                mesh.positions.push(Vec3::new(pos_raw[v * 3], pos_raw[v * 3 + 1], pos_raw[v * 3 + 2]));
-                if nrm_raw.len() >= (v + 1) * 3 {
-                    mesh.normals.push(Vec3::new(nrm_raw[v * 3], nrm_raw[v * 3 + 1], nrm_raw[v * 3 + 2]).normalize());
-                } else {
+                let p = v * pos_stride;
+                if p + 12 > ps.len() { break; }
+                mesh.positions.push(Vec3::new(f32_le(ps, p), f32_le(ps, p + 4), f32_le(ps, p + 8)));
+            }
+            let added_v = mesh.positions.len() - base_v as usize;
+
+            if let Some((ref nb, nc, ns, _)) = nrm_opt {
+                let nbs: &[u8] = nb;
+                let lim = added_v.min(nc);
+                for v in 0..lim {
+                    let p = v * ns;
+                    if p + 12 > nbs.len() { break; }
+                    mesh.normals.push(Vec3::new(f32_le(nbs, p), f32_le(nbs, p + 4), f32_le(nbs, p + 8)).normalize());
+                }
+                while mesh.normals.len() < mesh.positions.len() {
                     mesh.normals.push(Vec3::Y);
                 }
-                if any_uv {
-                    if mesh.uvs.len() < base_v as usize + v {
-                        mesh.uvs.resize(base_v as usize + v, Vec2::ZERO);
-                    }
-                    if uv_raw.len() >= (v + 1) * 2 {
-                        mesh.uvs.push(Vec2::new(uv_raw[v * 2], uv_raw[v * 2 + 1]));
-                    } else {
-                        mesh.uvs.push(Vec2::ZERO);
+            } else {
+                mesh.normals.resize(mesh.positions.len(), Vec3::Y);
+            }
+
+            if any_uv {
+                if mesh.uvs.len() < base_v as usize {
+                    mesh.uvs.resize(base_v as usize, Vec2::ZERO);
+                }
+                if let Some((ref ub, uc, us, _)) = uv_opt {
+                    let ubs: &[u8] = ub;
+                    let lim = added_v.min(uc);
+                    for v in 0..lim {
+                        let p = v * us;
+                        if p + 8 > ubs.len() { break; }
+                        mesh.uvs.push(Vec2::new(f32_le(ubs, p), f32_le(ubs, p + 4)));
                     }
                 }
-                if tan_raw.len() >= (v + 1) * 4 {
-                    mesh.tangents.push([tan_raw[v * 4], tan_raw[v * 4 + 1], tan_raw[v * 4 + 2], tan_raw[v * 4 + 3]]);
+                while mesh.uvs.len() < mesh.positions.len() {
+                    mesh.uvs.push(Vec2::ZERO);
+                }
+            }
+
+            if let Some((ref tb, tc, ts, _)) = tan_opt {
+                let tbs: &[u8] = tb;
+                let lim = added_v.min(tc);
+                for v in 0..lim {
+                    let p = v * ts;
+                    if p + 16 > tbs.len() { break; }
+                    mesh.tangents.push([f32_le(tbs, p), f32_le(tbs, p + 4), f32_le(tbs, p + 8), f32_le(tbs, p + 12)]);
                 }
             }
 
@@ -921,19 +919,79 @@ fn load_gltf_core<'a>(
                 .and_then(|i| mat_map.get(i).copied())
                 .unwrap_or(0);
 
-            let idx_raw = if let Some(ia) = prim.get("indices").and_then(|v| v.as_usize()) {
-                read_indices(ia)
+            if let Some(ia) = prim.get("indices").and_then(|v| v.as_usize()) {
+                if let Some(acc) = accessors.get(ia) {
+                    let count = acc.get("count").and_then(|v| v.as_usize()).unwrap_or(0);
+                    let comp_type = acc.get("componentType").and_then(|v| v.as_usize()).unwrap_or(5125);
+                    let elem_bytes = match comp_type { 5121 => 1usize, 5123 => 2, _ => 4 };
+                    if let Some((raw, _, _, _)) = fetch_accessor_raw(ia, elem_bytes) {
+                        let bs: &[u8] = &raw;
+                        let n_tris = count / 3;
+                        match comp_type {
+                            5121 => {
+                                for t in 0..n_tris {
+                                    let o = t * 3;
+                                    if o + 3 > bs.len() { break; }
+                                    mesh.indices.push([base_v + bs[o] as u32, base_v + bs[o + 1] as u32, base_v + bs[o + 2] as u32]);
+                                    mesh.tri_materials.push(mat_idx);
+                                }
+                            }
+                            5123 => {
+                                for t in 0..n_tris {
+                                    let o = t * 6;
+                                    if o + 6 > bs.len() { break; }
+                                    let a = u16::from_le_bytes([bs[o], bs[o + 1]]) as u32;
+                                    let b = u16::from_le_bytes([bs[o + 2], bs[o + 3]]) as u32;
+                                    let c = u16::from_le_bytes([bs[o + 4], bs[o + 5]]) as u32;
+                                    mesh.indices.push([base_v + a, base_v + b, base_v + c]);
+                                    mesh.tri_materials.push(mat_idx);
+                                }
+                            }
+                            _ => {
+                                for t in 0..n_tris {
+                                    let o = t * 12;
+                                    if o + 12 > bs.len() { break; }
+                                    let a = u32::from_le_bytes([bs[o], bs[o + 1], bs[o + 2], bs[o + 3]]);
+                                    let b = u32::from_le_bytes([bs[o + 4], bs[o + 5], bs[o + 6], bs[o + 7]]);
+                                    let c = u32::from_le_bytes([bs[o + 8], bs[o + 9], bs[o + 10], bs[o + 11]]);
+                                    mesh.indices.push([base_v + a, base_v + b, base_v + c]);
+                                    mesh.tri_materials.push(mat_idx);
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
-                (0..v_count as u32).collect()
-            };
-            for tri in idx_raw.chunks_exact(3) {
-                mesh.indices.push([base_v + tri[0], base_v + tri[1], base_v + tri[2]]);
-                mesh.tri_materials.push(mat_idx);
+                let n_tris = added_v / 3;
+                for t in 0..n_tris {
+                    let o = base_v + (t * 3) as u32;
+                    mesh.indices.push([o, o + 1, o + 2]);
+                    mesh.tri_materials.push(mat_idx);
+                }
             }
         }
-        // Only keep normals if actually present in glTF
         if mesh.normals.len() != mesh.positions.len() { mesh.normals.clear(); }
         if mesh.tangents.len() != mesh.positions.len() { mesh.tangents.clear(); }
+        (mesh, mname)
+    };
+
+    let parsed_meshes: Vec<(Mesh, String)> = if meshes_j.len() <= 1 {
+        (0..meshes_j.len()).map(parse_one_mesh).collect()
+    } else {
+        let mut out: Vec<Option<(Mesh, String)>> = (0..meshes_j.len()).map(|_| None).collect();
+        let out_ptr = out.as_mut_ptr() as usize;
+        crate::sampler::parallel_for_chunks(meshes_j.len(), |mi| {
+            let item = parse_one_mesh(mi);
+            // SAFETY: Each index `mi` writes exclusively to `out[mi]`.
+            unsafe {
+                *(out_ptr as *mut Option<(Mesh, String)>).add(mi) = Some(item);
+            }
+        });
+        out.into_iter().flatten().collect()
+    };
+
+    let mut mesh_scene_ids: Vec<(usize, String)> = Vec::with_capacity(parsed_meshes.len());
+    for (mesh, mname) in parsed_meshes {
         let s_idx = scene.add_mesh(mesh);
         mesh_scene_ids.push((s_idx, mname));
     }

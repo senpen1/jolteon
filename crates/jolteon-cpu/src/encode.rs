@@ -12,13 +12,26 @@ use jolteon_ir::{cryptomatte_hash_f32, f32_to_f16, Scene};
 // CRC-32 & Adler-32
 // ─────────────────────────────────────────────────────────────────────────────
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            let mask = (c & 1).wrapping_neg();
+            c = (c >> 1) ^ (0xEDB8_8320 & mask);
+            k += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize];
     }
     crc
 }
@@ -59,6 +72,22 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 // Fast Zero-Dep PNG Encoder (Paeth filter + Fixed-Huffman Zero-Run Deflate)
 // ─────────────────────────────────────────────────────────────────────────────
 
+const FIXED_LIT_TABLE: [(u16, u8); 256] = {
+    let mut t = [(0u16, 0u8); 256];
+    let mut sym = 0u32;
+    while sym < 256 {
+        let (code, len) = if sym <= 143 {
+            (0x30 + sym, 8u32)
+        } else {
+            (0x190 + (sym - 144), 9u32)
+        };
+        let rev = (code.reverse_bits() >> (32 - len)) as u16;
+        t[sym as usize] = (rev, len as u8);
+        sym += 1;
+    }
+    t
+};
+
 struct BitWriter {
     out: Vec<u8>,
     buf: u64,
@@ -71,10 +100,10 @@ impl BitWriter {
     fn write_bits(&mut self, val: u32, n: u32) {
         self.buf |= (val as u64) << self.bits;
         self.bits += n;
-        while self.bits >= 8 {
-            self.out.push(self.buf as u8);
-            self.buf >>= 8;
-            self.bits -= 8;
+        if self.bits >= 32 {
+            self.out.extend_from_slice(&(self.buf as u32).to_le_bytes());
+            self.buf >>= 32;
+            self.bits -= 32;
         }
     }
     #[inline(always)]
@@ -82,7 +111,15 @@ impl BitWriter {
         let rev = code_msb.reverse_bits() >> (32 - len);
         self.write_bits(rev, len);
     }
+    fn flush_bytes(&mut self) {
+        while self.bits >= 8 {
+            self.out.push(self.buf as u8);
+            self.buf >>= 8;
+            self.bits -= 8;
+        }
+    }
     fn finish(mut self) -> Vec<u8> {
+        self.flush_bytes();
         if self.bits > 0 { self.out.push(self.buf as u8); }
         self.out
     }
@@ -90,11 +127,8 @@ impl BitWriter {
 
 #[inline(always)]
 fn emit_fixed_lit(bw: &mut BitWriter, sym: u32) {
-    if sym <= 143 {
-        bw.write_huff(0x30 + sym, 8);
-    } else {
-        bw.write_huff(0x190 + (sym - 144), 9);
-    }
+    let (code, len) = FIXED_LIT_TABLE[sym as usize];
+    bw.write_bits(code as u32, len as u32);
 }
 
 #[inline(always)]
@@ -250,6 +284,7 @@ impl<W: std::io::Write> StreamPngEncoder<W> {
         debug_assert_eq!(self.rows_written, self.height);
         // End-of-block symbol 256 (7 bits of 0)
         self.bw.write_huff(0, 7);
+        self.bw.flush_bytes();
         if self.bw.bits > 0 {
             self.bw.out.push(self.bw.buf as u8);
             self.bw.buf = 0;

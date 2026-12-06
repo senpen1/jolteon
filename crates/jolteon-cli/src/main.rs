@@ -66,6 +66,13 @@ impl FrameRenderer {
         }
     }
 
+    #[cfg(feature = "gpu")]
+    fn warm_for(&self, cfg: &RenderConfig) {
+        if let Self::Gpu { context, .. } = self {
+            context.warm_pipelines(cfg);
+        }
+    }
+
     fn render(&self, scene: &Scene, cfg: &RenderConfig) -> Result<RenderOutput, String> {
         match self {
             Self::Cpu => Ok(render_scene(scene, cfg)),
@@ -382,34 +389,48 @@ fn cmd_render(args: &[String]) -> ExitCode {
         Ok(())
     };
 
-    // Overlap GPU device + shader library initialization with scene loading & texture decoding.
+    // Overlap GPU device + shader library initialization with scene loading & texture decoding,
+    // moving `session.scene` with zero cloning across the channel.
     #[cfg(feature = "gpu")]
     if backend != BackendPref::Cpu && turntable_bench == 0 && sheet_kind.is_none() {
+        let prof = std::env::var_os("JOLTEON_PROFILE").is_some();
+        let t_all = std::time::Instant::now();
         return std::thread::scope(|scope| {
             let (job, incoming) = std::sync::mpsc::sync_channel::<(Scene, RenderConfig)>(1);
             let (reply, output) = std::sync::mpsc::sync_channel(1);
+            let warm_cfg = session.config;
             scope.spawn(move || {
+                let t_open = std::time::Instant::now();
                 let renderer = FrameRenderer::open(backend);
+                if let Ok(ref r) = renderer {
+                    r.warm_for(&warm_cfg);
+                }
+                let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
                 if let Ok((scene, cfg)) = incoming.recv() {
+                    let t_ren = std::time::Instant::now();
                     let result = renderer
                         .as_ref()
                         .map_err(Clone::clone)
                         .and_then(|r| r.render(&scene, &cfg));
-                    let _ = reply.send(result);
+                    let ren_ms = t_ren.elapsed().as_secs_f64() * 1000.0;
+                    let _ = reply.send((result, scene, open_ms, ren_ms));
                 }
             });
+            let t_load = std::time::Instant::now();
             if let Err(code) = load_and_setup(&mut session) {
                 drop(job);
                 return code;
             }
-            if job.send((session.scene.clone(), session.config)).is_err() {
+            let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+            let moved_scene = std::mem::take(&mut session.scene);
+            if job.send((moved_scene, session.config)).is_err() {
                 eprintln!("ERR [gpu]: renderer worker terminated unexpectedly");
                 return ExitCode::from(1);
             }
             drop(job);
-            let out = match output.recv() {
-                Ok(Ok(o)) => o,
-                Ok(Err(e)) => {
+            let (out, returned_scene, open_ms, ren_ms) = match output.recv() {
+                Ok((Ok(o), s, om, rm)) => (o, s, om, rm),
+                Ok((Err(e), _, _, _)) => {
                     eprintln!("ERR [gpu]: {e}");
                     return ExitCode::from(1);
                 }
@@ -418,7 +439,9 @@ fn cmd_render(args: &[String]) -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
+            session.scene = returned_scene;
             print!("{}", out.summary);
+            let t_png = std::time::Instant::now();
             if let Some(ref p) = out_png {
                 let png = encode_png_rgba(session.config.width, session.config.height, &out.rgba8);
                 if let Err(e) = std::fs::write(p, png) {
@@ -426,12 +449,19 @@ fn cmd_render(args: &[String]) -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
+            let png_ms = t_png.elapsed().as_secs_f64() * 1000.0;
             if let Some(ref p) = out_exr {
                 let exr = encode_openexr(&out.buffers, &session.scene);
                 if let Err(e) = std::fs::write(p, exr) {
                     eprintln!("ERR: write '{p}': {e}");
                     return ExitCode::from(1);
                 }
+            }
+            if prof {
+                eprintln!(
+                    "PROFILE[cli]: load={load_ms:.1}ms gpu_open={open_ms:.1}ms render={ren_ms:.1}ms png={png_ms:.1}ms total={:.1}ms",
+                    t_all.elapsed().as_secs_f64() * 1000.0
+                );
             }
             if cfg.strict && !out.audit.strict_pass {
                 ExitCode::from(1)
