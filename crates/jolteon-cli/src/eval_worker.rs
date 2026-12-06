@@ -11,6 +11,7 @@ use std::{
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut backend = BackendPref::default_for_build();
     let mut strict = true;
+    let mut save_on_fail = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -27,6 +28,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             },
             "--strict" => strict = true,
             "--no-strict" => strict = false,
+            "--save-on-fail" => save_on_fail = true,
             _ => {
                 eprintln!("unknown eval-worker option '{arg}'");
                 return ExitCode::from(2);
@@ -41,7 +43,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match serve(io::stdin().lock(), io::stdout().lock(), &renderer, strict) {
+    match serve(io::stdin().lock(), io::stdout().lock(), &renderer, strict, save_on_fail) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("ERR [worker]: {e}");
@@ -55,6 +57,7 @@ fn serve(
     mut output: impl Write,
     renderer: &FrameRenderer,
     strict: bool,
+    save_on_fail: bool,
 ) -> io::Result<()> {
     output.write_all(b"READY\0")?;
     output.flush()?;
@@ -64,7 +67,7 @@ fn serve(
         let result = (|| {
             let script = std::str::from_utf8(&script).map_err(|e| e.to_string())?;
             let out = std::str::from_utf8(&out).map_err(|e| e.to_string())?;
-            eval_png(Path::new(script), Path::new(out), renderer, strict)
+            eval_png(Path::new(script), Path::new(out), renderer, strict, save_on_fail)
         })();
         let (status, summary) = match result {
             Ok(s) => ("OK", s),
@@ -95,11 +98,13 @@ fn eval_png(
     out: &Path,
     renderer: &FrameRenderer,
     strict: bool,
+    save_on_fail: bool,
 ) -> Result<String, String> {
     let code =
         fs::read_to_string(script).map_err(|e| format!("read '{}': {e}", script.display()))?;
     let mut session = Session::new();
     session.base_dir = script.parent().map(Path::to_owned);
+    session.save_on_fail = save_on_fail;
     let result = match renderer {
         FrameRenderer::Cpu => session.eval_to_png_auto(&code, strict, out)?,
         #[cfg(feature = "gpu")]
@@ -113,7 +118,8 @@ fn eval_png(
             result
         }
     };
-    if result.rendered {
+    // a kept strict FAIL (--save-on-fail) is reported as ERR with its summary; the PNG stays on disk
+    if result.rendered && (result.ok || !strict) {
         Ok(result.summary)
     } else {
         Err(result.summary)

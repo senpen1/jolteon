@@ -82,3 +82,41 @@ fn a_failed_decode_does_not_install_partial_materials_or_consume_undo() {
     assert!(!session.vars.contains_key("hinge"));
     assert!(session.undo().is_err());
 }
+
+#[test]
+fn mat_from_only_slot_replaces_just_that_slot() {
+    use jolteon_ir::Material;
+    let mut session = Session::new();
+    let r = session.eval_probe("hero = sphere(0.4)\ncamera(fov=45) | frame(hero)", false);
+    assert!(!r.summary.starts_with("ERR"), "{}", r.summary);
+    let mut concrete = Material::preset("ceramic");
+    concrete.name = "cr_concrete".into();
+    let mut yellow = Material::preset("ceramic");
+    yellow.name = "cr_yellow".into();
+    let a = session.scene.add_material(concrete);
+    let b = session.scene.add_material(yellow);
+    let oi = session.vars["hero"][0];
+    let mi = session.scene.objects[oi].mesh_idx;
+    let mut m = (*session.scene.meshes[mi]).clone();
+    m.tri_materials = (0..m.indices.len()).map(|i| if i % 2 == 0 { a } else { b }).collect();
+    session.scene.meshes[mi] = std::sync::Arc::new(m);
+    session.scene.objects[oi].material_override = None;
+
+    let r = session.eval_probe(r#"hero | mat("blue", from="cr_concrete", only_slot=true, base=(0.2, 0.4, 0.9))"#, false);
+    assert!(!r.summary.starts_with("ERR"), "{}", r.summary);
+    let o = &session.scene.objects[oi];
+    assert!(o.material_override.is_none(), "only_slot must not override the whole object");
+    let tm = &session.scene.meshes[o.mesh_idx].tri_materials;
+    let blue = session.scene.materials.iter().position(|m| m.name == "blue").unwrap() as u32;
+    assert!(tm.iter().all(|&t| t == blue || t == b), "other slots must stay");
+    assert_eq!(tm.iter().filter(|&&t| t == b).count(), tm.len() / 2);
+    assert!(!tm.contains(&a));
+
+    // default (no only_slot): whole-object override as before
+    let r = session.eval_probe(r#"hero | mat("all", from="cr_yellow")"#, false);
+    assert!(!r.summary.starts_with("ERR"), "{}", r.summary);
+    assert!(session.scene.objects[oi].material_override.is_some());
+
+    let r = session.eval_probe(r#"hero | mat("x", only_slot=true)"#, false);
+    assert!(r.summary.contains("only_slot"), "{}", r.summary);
+}
